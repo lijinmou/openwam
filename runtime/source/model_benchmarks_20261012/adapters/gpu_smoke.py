@@ -1,3 +1,25 @@
+def frozen_hash(model, model_name):
+    """Verify complete OpenWAM frozen parameters across placement and updates.
+
+    Restored from the existing host30 OpenWAM adapter; no sampling or sentinel
+    digest is used. Other model families need their own auxiliary coverage.
+    """
+    import hashlib
+    import torch
+    if model_name != 'openwam':
+        raise ValueError('This restored frozen_hash covers OpenWAM only')
+    digest = hashlib.sha256()
+    for name, parameter in model.named_parameters():
+        if parameter.requires_grad:
+            continue
+        digest.update(name.encode())
+        digest.update(str(parameter.dtype).encode())
+        digest.update(str(tuple(parameter.shape)).encode())
+        values = parameter.detach().contiguous().reshape(-1).view(torch.uint8)
+        digest.update(values.cpu().numpy().tobytes())
+    return digest.hexdigest()
+
+
 def device_memory_snapshot():
     import torch
     import subprocess
