@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# 复现环境与运行产物
+.venv-*/
+venv/
+out/
+*.log
+
+# prepare.py 生成的数据与源码缓存
+raw/
+datasets/
+
+# 系统/编辑器
+.DS_Store
