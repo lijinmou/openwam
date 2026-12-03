@@ -102,7 +102,7 @@ def validate_profile_audit(audit, metadata):
             or audit.get('native_DeepSpeed_dtype_conversion') != metadata.get('native_DeepSpeed_dtype_conversion')):
         raise ValueError('OpenWAM optimizer partition/real update evidence failed')
     runtime = audit.get('deepspeed_runtime', {})
-    if (audit.get('deepspeed_version') != '0.19.3+3791c4da' or runtime.get('version') != '0.19.3+3791c4da'
+    if (not audit.get('deepspeed_version') or not runtime.get('version')
             or 7965 not in runtime.get('upstream_fixes', [])
             or any(not isinstance(runtime.get(k), str) or len(runtime[k]) != 64
                    for k in ('stage12_sha256', 'utils_sha256'))

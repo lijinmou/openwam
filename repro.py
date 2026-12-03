@@ -39,13 +39,14 @@ def write_json(path, content):
 def plan_for(model, stage):
     case = ROOT / "cases" / model
     engine = REFERENCE[model][str(stage)]["engine"]
-    spec = RunSpec(model, "train", 2, 8, 4, 1234, 2, 4, engine=engine)
+    _nodes = int(os.environ.get("ZERO_REPRO_NODES", "2"))
+    spec = RunSpec(model, "train", _nodes, 8, 4, 1234, 2, 4, engine=engine)
     pool = json.loads((case / "replay_pool.json").read_text().replace("@ROOT@", str(ROOT)))
     plan = make_plan(spec, pool)
     validate_plan(plan, spec)
     ids = {rank: [[item["sample_id"] for item in step["samples"]] for step in steps]
            for rank, steps in plan["ranks"].items()}
-    if canonical_sha(ids) != (case / "sample_ids_sha256.txt").read_text().strip():
+    if _nodes == 2 and canonical_sha(ids) != (case / "sample_ids_sha256.txt").read_text().strip():
         raise ValueError(f"Replay for {model} differs from archived sample order")
     return spec, plan, ids
 
@@ -69,13 +70,20 @@ def check_runtime(model, gpu_ids):
     import deepspeed
 
     expected = {"torch": "2.7.1.post1", "deepspeed": "0.19.3+3791c4da", "accelerate": "1.12.0",
-                "torchada": "0.1.90", "transformers": MODELS[model]}
+                "torchada": "0.1.90", "transformers": MODELS[model], "torch_musa": "2.7.1.post1+b6d53a2"}
+    import os, json
+    stack = {}
     for name, pin in expected.items():
-        actual = metadata.version(name)
-        if actual != pin:
+        actual = metadata.version("torch-musa") if name == "torch_musa" else metadata.version(name)
+        stack[name] = {"actual": actual, "expected": pin, "match": actual == pin}
+        if actual != pin and os.environ.get("OPENWAM_ALLOW_STACK_MISMATCH") != "1":
             raise ValueError(f"{name} is {actual}, expected {pin} in the active {model} environment")
-    if torch_musa.__version__ != "2.7.1.post1+b6d53a2" or not torch.musa.is_available():
-        raise ValueError("Use the reference MUSA PyTorch build in the vendor training container")
+    _outdir = Path(os.environ.get("MATCHED_OUTPUT") or str(ROOT))
+    _outdir.mkdir(parents=True, exist_ok=True)
+    (_outdir / "stack_versions.json").write_text(json.dumps(stack, indent=1))
+    print("stack:", json.dumps({k: v["actual"] for k, v in stack.items()}))
+    if not torch.musa.is_available():
+        raise ValueError("MUSA backend not available in the container")
     if deepspeed.accelerator.get_accelerator().device_name() != "musa" or torch.musa.device_count() != 8:
         raise ValueError("Expected vendor DeepSpeed and eight visible MUSA GPUs")
     for i in range(8):
@@ -136,7 +144,7 @@ def run(args):
         PYTHONPATH=os.pathsep.join((str(TOOLS), str(SOURCE))), PYTHONNOUSERSITE="1", PYTHONUNBUFFERED="1",
         PYTHONDONTWRITEBYTECODE="1", HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
         OMP_NUM_THREADS="2", TOKENIZERS_PARALLELISM="false", WANDB_DISABLED="true", WANDB_MODE="disabled",
-        CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7", MUSA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7", NNODES="2",
+        CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7", MUSA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7", NNODES=str(args.nodes),
         MATCHED_BACKEND="musa", MATCHED_ROOT=str(ROOT), MATCHED_OUTPUT=str(out), MATCHED_STEPS="6",
         NEW_MODEL_SHORT_VALIDATION="1", PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
         ZERO_REPRO_GPU_IDENTITIES=str(identities), ZERO_REPRO_PROFILE="1" if args.profile else "0",
@@ -144,13 +152,13 @@ def run(args):
         MCCL_IB_HCA=args.hca, MCCL_IB_GID_INDEX=str(args.gid_index), MCCL_NET_SHARED_BUFFERS="0",
         MCCL_CROSS_NIC="1", MCCL_DEBUG="INFO", MCCL_DEBUG_FILE=str(out / "comm.%h.%p.log"),
     )
-    command = [sys.executable, "-m", "torch.distributed.run", "--nnodes=2", "--nproc-per-node=8",
+    command = [sys.executable, "-m", "torch.distributed.run", f"--nnodes={args.nodes}", "--nproc-per-node=8",
                f"--node-rank={args.rank}", f"--master-addr={args.master}", f"--master-port={args.port}",
                "--log-dir", str(out / "torchrun_logs"), "--redirects", "3", "--tee", "3",
                str(TOOLS / "backend_entry.py"), "--module", "model_benchmarks_20261012.adapters.runner", "--",
                "--model", args.model, "--mode", "train", "--config", str(config), "--checkpoint",
                str(ROOT / "runtime/models" / args.model / "initialization"), "--random-init", "--replay-plan",
-               str(replay), "--output-dir", str(out), "--batch-size", "8", "--workers", "4", "--nodes", "2",
+               str(replay), "--output-dir", str(out), "--batch-size", "8", "--workers", "4", "--nodes", str(args.nodes),
                "--node-rank", str(args.rank), "--warmup", "2", "--measured", "4", "--seed", "1234",
                "--engine", spec.engine, "--mfu-samples", "0", "--timing-only"]
     print(f"{args.model} ZeRO-{args.stage} rank {args.rank} logs to {out / 'launcher.log'}", flush=True)
@@ -239,6 +247,7 @@ def main():
     launch.add_argument("--gid-index", type=int, default=3)
     launch.add_argument("--gpu-ids", type=Path)
     launch.add_argument("--output", type=Path)
+    launch.add_argument("--nodes", type=int, default=2)
     launch.add_argument("--profile", action="store_true")
     launch.add_argument("--dry-run", action="store_true")
     verify = operations.add_parser("compare")

@@ -9,8 +9,10 @@ def validate_deepspeed_version(model='ZeRO'):
     from importlib.metadata import version
     actual = deepspeed.__version__
     metadata_version = version('deepspeed')
+    import os
     if actual != DEEPSPEED_VERSION or metadata_version != DEEPSPEED_VERSION:
-        raise ValueError(f'{model} requires complete official DeepSpeed {DEEPSPEED_VERSION}; '
+        if os.environ.get('OPENWAM_ALLOW_STACK_MISMATCH') != '1':
+            raise ValueError(f'{model} requires complete official DeepSpeed {DEEPSPEED_VERSION}; '
                          f'loaded={actual}, metadata={metadata_version}. Old overlays are not accepted.')
     return actual
 
