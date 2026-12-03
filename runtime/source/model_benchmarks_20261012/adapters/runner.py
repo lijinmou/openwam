@@ -237,6 +237,10 @@ def execute(args):
                 engine = NativeZeroProfile(spec, repo, model, wrapped, native_cfg, counts, device)
             optimizer_options = engine.optimizer_options
             audit = engine.audit(require_states=False)
+            if spec.engine in OPENWAM_ZERO_ENGINES or spec.engine in MOTUS_ZERO_ENGINES:
+                from .shard_group_evidence import capture_shard_group
+                atomic_json(args.output_dir / f"actual_shard_group_r{recording_rank}.json",
+                            capture_shard_group(engine))
             scheduler = None  # Native engine owns the original external scheduler.
         else:
             args._failure_stage = "full_replica_gpu_state"
@@ -285,10 +289,9 @@ def execute(args):
         prepare, predict, postprocess, audit = infer_native(spec.model, model, native_cfg, args.checkpoint, manifest,
             random_init=getattr(args,'random_init',False))
         counts["parameters"] += audit.get("external_text_encoder_frozen_parameters", 0)
-    gpu = torch.cuda.get_device_name(local_rank)
-    props = torch.cuda.get_device_properties(local_rank)
-    device_record = {"rank": recording_rank, "sampling_rank": sampling_rank, "gpu_name": gpu,
-                     "gpu_uuid": str(props.uuid), "total_memory_bytes": props.total_memory}
+    from backend_identity import build_device_record
+    device_record = build_device_record(recording_rank, sampling_rank, local_rank)
+    gpu = device_record['gpu_name']
     atomic_json(args.output_dir / f"device_r{recording_rank}.json", device_record)
     torch.cuda.synchronize()
     atomic_json(args.output_dir / f'memory_initialized_r{recording_rank}.json', device_memory_snapshot())
@@ -559,7 +562,8 @@ def guarded_execute(args):
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
         rank = int(os.environ.get("RANK", "0"))
         recording_rank = rank if args.mode == "train" else local_rank
-        props = torch.cuda.get_device_properties(local_rank)
+        from backend_identity import build_device_record
+        device_record = build_device_record(recording_rank, recording_rank, local_rank)
         if getattr(args, 'random_init', False):
             from .native_random import reference
             _, digest = reference(args.checkpoint, args.model, args.seed)
@@ -569,9 +573,9 @@ def guarded_execute(args):
         atomic_json(args.output_dir / f"capacity_r{recording_rank}.json", {
             "status": "CUDA_OOM", "capacity_only": args.capacity_only,
             "model": args.model, "engine": args.engine, "batch_size": args.batch_size,
-            "rank": recording_rank, "gpu_uuid": str(props.uuid),
-            "total_memory_bytes": props.total_memory,
-            "gpu_name": torch.cuda.get_device_name(local_rank),
+            "rank": recording_rank, "gpu_uuid": device_record['gpu_uuid'],
+            "total_memory_bytes": device_record['total_memory_bytes'],
+            "gpu_name": device_record['gpu_name'],
             "checkpoint_manifest_sha256": digest, "failure_stage": getattr(args, "_failure_stage", "startup"),
             "real_completed_updates_or_requests": getattr(args, "_completed_updates_or_requests", 0),
             "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
