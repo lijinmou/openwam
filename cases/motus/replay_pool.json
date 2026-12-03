@@ -1,0 +1,107 @@
+[
+  {
+    "sample_id": "8",
+    "native_index": 8,
+    "episode": "blocks_ranking_rgb/3",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "11",
+    "native_index": 11,
+    "episode": "handover_block/1",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "7",
+    "native_index": 7,
+    "episode": "blocks_ranking_rgb/2",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "12",
+    "native_index": 12,
+    "episode": "handover_block/2",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "6",
+    "native_index": 6,
+    "episode": "blocks_ranking_rgb/1",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "3",
+    "native_index": 3,
+    "episode": "adjust_bottle/3",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "2",
+    "native_index": 2,
+    "episode": "adjust_bottle/2",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "13",
+    "native_index": 13,
+    "episode": "handover_block/3",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "9",
+    "native_index": 9,
+    "episode": "blocks_ranking_rgb/4",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "0",
+    "native_index": 0,
+    "episode": "adjust_bottle/0",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "1",
+    "native_index": 1,
+    "episode": "adjust_bottle/1",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "4",
+    "native_index": 4,
+    "episode": "adjust_bottle/4",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "5",
+    "native_index": 5,
+    "episode": "blocks_ranking_rgb/0",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "14",
+    "native_index": 14,
+    "episode": "handover_block/4",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "10",
+    "native_index": 10,
+    "episode": "handover_block/0",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  }
+]

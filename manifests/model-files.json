@@ -1,0 +1,186 @@
+{
+  "openwam": [
+    {
+      "path": "normalization_stats.npy",
+      "repo": "OpenWAM/OpenWAM-Alpha-Sim-RoboDojo",
+      "revision": "2c1302294e3ba8319bbdb2c803b7a27de9292d03",
+      "bytes": 2190,
+      "expected_sha256": "48bc266e0390f341c86dc3712501788c2bfdb75e44f005e41cc3e5820ace36a3",
+      "expected_git_blob_sha1": "1fc337ed4d8f65ed815196ddf95267344f1d774c",
+      "dest": "runtime/models/openwam/initialization/native/normalization_stats.npy"
+    },
+    {
+      "path": "tokenizer/google/umt5-xxl/special_tokens_map.json",
+      "repo": "OpenWAM/OpenWAM-Alpha-Sim-RoboDojo",
+      "revision": "2c1302294e3ba8319bbdb2c803b7a27de9292d03",
+      "bytes": 6623,
+      "expected_sha256": null,
+      "expected_git_blob_sha1": "14855e7052ffbb595057dfd791d293c1c940db2c",
+      "dest": "runtime/models/openwam/initialization/native/tokenizer/google/umt5-xxl/special_tokens_map.json"
+    },
+    {
+      "path": "tokenizer/google/umt5-xxl/spiece.model",
+      "repo": "OpenWAM/OpenWAM-Alpha-Sim-RoboDojo",
+      "revision": "2c1302294e3ba8319bbdb2c803b7a27de9292d03",
+      "bytes": 4548313,
+      "expected_sha256": "e3909a67b780650b35cf529ac782ad2b6b26e6d1f849d3fbb6a872905f452458",
+      "expected_git_blob_sha1": "2fe5f347e9f9367585589ae89e997dfbd5cf802c",
+      "dest": "runtime/models/openwam/initialization/native/tokenizer/google/umt5-xxl/spiece.model"
+    },
+    {
+      "path": "tokenizer/google/umt5-xxl/tokenizer.json",
+      "repo": "OpenWAM/OpenWAM-Alpha-Sim-RoboDojo",
+      "revision": "2c1302294e3ba8319bbdb2c803b7a27de9292d03",
+      "bytes": 16837417,
+      "expected_sha256": "6e197b4d3dbd71da14b4eb255f4fa91c9c1f2068b20a2de2472967ca3d22602b",
+      "expected_git_blob_sha1": "7bd4ee3cf5633e49c0e06a3aac2a621559e6222a",
+      "dest": "runtime/models/openwam/initialization/native/tokenizer/google/umt5-xxl/tokenizer.json"
+    },
+    {
+      "path": "tokenizer/google/umt5-xxl/tokenizer_config.json",
+      "repo": "OpenWAM/OpenWAM-Alpha-Sim-RoboDojo",
+      "revision": "2c1302294e3ba8319bbdb2c803b7a27de9292d03",
+      "bytes": 61728,
+      "expected_sha256": null,
+      "expected_git_blob_sha1": "4e1cc1cd85599ce0b47fd0a746af188fe4043ff2",
+      "dest": "runtime/models/openwam/initialization/native/tokenizer/google/umt5-xxl/tokenizer_config.json"
+    }
+  ],
+  "motus": [
+    {
+      "path": "chat_template.json",
+      "repo": "Qwen/Qwen3-VL-2B-Instruct",
+      "revision": "89644892e4d85e24eaac8bacfd4f463576704203",
+      "bytes": 5502,
+      "expected_sha256": null,
+      "expected_git_blob_sha1": "e49e75bdda104c8de941eb20e0b3765184fb27bc",
+      "dest": "runtime/models/motus/initialization/native/vlm/chat_template.json"
+    },
+    {
+      "path": "config.json",
+      "repo": "Qwen/Qwen3-VL-2B-Instruct",
+      "revision": "89644892e4d85e24eaac8bacfd4f463576704203",
+      "bytes": 1505,
+      "expected_sha256": null,
+      "expected_git_blob_sha1": "0cd8c646eb55794594b14fefcd1d3acea5cc000f",
+      "dest": "runtime/models/motus/initialization/native/vlm/config.json"
+    },
+    {
+      "path": "generation_config.json",
+      "repo": "Qwen/Qwen3-VL-2B-Instruct",
+      "revision": "89644892e4d85e24eaac8bacfd4f463576704203",
+      "bytes": 269,
+      "expected_sha256": null,
+      "expected_git_blob_sha1": "7bb37933d2d86e4ceaabcc6540be989658f238e9",
+      "dest": "runtime/models/motus/initialization/native/vlm/generation_config.json"
+    },
+    {
+      "path": "merges.txt",
+      "repo": "Qwen/Qwen3-VL-2B-Instruct",
+      "revision": "89644892e4d85e24eaac8bacfd4f463576704203",
+      "bytes": 1671839,
+      "expected_sha256": null,
+      "expected_git_blob_sha1": "20024bfe7c83998e9aeaf98a0cd6a2ce6306c2f0",
+      "dest": "runtime/models/motus/initialization/native/vlm/merges.txt"
+    },
+    {
+      "path": "preprocessor_config.json",
+      "repo": "Qwen/Qwen3-VL-2B-Instruct",
+      "revision": "89644892e4d85e24eaac8bacfd4f463576704203",
+      "bytes": 390,
+      "expected_sha256": null,
+      "expected_git_blob_sha1": "2ea84a437d448ff71b08df68fdd949d5cc4ebb64",
+      "dest": "runtime/models/motus/initialization/native/vlm/preprocessor_config.json"
+    },
+    {
+      "path": "tokenizer.json",
+      "repo": "Qwen/Qwen3-VL-2B-Instruct",
+      "revision": "89644892e4d85e24eaac8bacfd4f463576704203",
+      "bytes": 7032403,
+      "expected_sha256": null,
+      "expected_git_blob_sha1": "c6cc1014128b19d1fc46b1d30a23e3b1d35db421",
+      "dest": "runtime/models/motus/initialization/native/vlm/tokenizer.json"
+    },
+    {
+      "path": "tokenizer_config.json",
+      "repo": "Qwen/Qwen3-VL-2B-Instruct",
+      "revision": "89644892e4d85e24eaac8bacfd4f463576704203",
+      "bytes": 10868,
+      "expected_sha256": null,
+      "expected_git_blob_sha1": "d3d3763207692c78780f4bf42d4dadf49a5c8012",
+      "dest": "runtime/models/motus/initialization/native/vlm/tokenizer_config.json"
+    },
+    {
+      "path": "video_preprocessor_config.json",
+      "repo": "Qwen/Qwen3-VL-2B-Instruct",
+      "revision": "89644892e4d85e24eaac8bacfd4f463576704203",
+      "bytes": 385,
+      "expected_sha256": null,
+      "expected_git_blob_sha1": "3ba673a5ad7d4d13f54155ecd38b2a94a6dac8fe",
+      "dest": "runtime/models/motus/initialization/native/vlm/video_preprocessor_config.json"
+    },
+    {
+      "path": "vocab.json",
+      "repo": "Qwen/Qwen3-VL-2B-Instruct",
+      "revision": "89644892e4d85e24eaac8bacfd4f463576704203",
+      "bytes": 2776833,
+      "expected_sha256": null,
+      "expected_git_blob_sha1": "4783fe10ac3adce15ac8f358ef5462739852c569",
+      "dest": "runtime/models/motus/initialization/native/vlm/vocab.json"
+    },
+    {
+      "path": "config.json",
+      "repo": "Wan-AI/Wan2.2-TI2V-5B",
+      "revision": "921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+      "bytes": 251,
+      "expected_sha256": null,
+      "expected_git_blob_sha1": "abb356dedbca416450700e180a6622626d789601",
+      "dest": "runtime/models/motus/initialization/native/wan/config.json"
+    },
+    {
+      "path": "configuration.json",
+      "repo": "Wan-AI/Wan2.2-TI2V-5B",
+      "revision": "921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+      "bytes": 43,
+      "expected_sha256": null,
+      "expected_git_blob_sha1": "d64db5cb6ceecfb2c7f0929427dc5f48bc4b7f37",
+      "dest": "runtime/models/motus/initialization/native/wan/configuration.json"
+    },
+    {
+      "path": "google/umt5-xxl/special_tokens_map.json",
+      "repo": "Wan-AI/Wan2.2-TI2V-5B",
+      "revision": "921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+      "bytes": 6623,
+      "expected_sha256": null,
+      "expected_git_blob_sha1": "14855e7052ffbb595057dfd791d293c1c940db2c",
+      "dest": "runtime/models/motus/initialization/native/wan/google/umt5-xxl/special_tokens_map.json"
+    },
+    {
+      "path": "google/umt5-xxl/spiece.model",
+      "repo": "Wan-AI/Wan2.2-TI2V-5B",
+      "revision": "921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+      "bytes": 4548313,
+      "expected_sha256": "e3909a67b780650b35cf529ac782ad2b6b26e6d1f849d3fbb6a872905f452458",
+      "expected_git_blob_sha1": "2fe5f347e9f9367585589ae89e997dfbd5cf802c",
+      "dest": "runtime/models/motus/initialization/native/wan/google/umt5-xxl/spiece.model"
+    },
+    {
+      "path": "google/umt5-xxl/tokenizer.json",
+      "repo": "Wan-AI/Wan2.2-TI2V-5B",
+      "revision": "921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+      "bytes": 16837417,
+      "expected_sha256": "6e197b4d3dbd71da14b4eb255f4fa91c9c1f2068b20a2de2472967ca3d22602b",
+      "expected_git_blob_sha1": "7bd4ee3cf5633e49c0e06a3aac2a621559e6222a",
+      "dest": "runtime/models/motus/initialization/native/wan/google/umt5-xxl/tokenizer.json"
+    },
+    {
+      "path": "google/umt5-xxl/tokenizer_config.json",
+      "repo": "Wan-AI/Wan2.2-TI2V-5B",
+      "revision": "921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+      "bytes": 61728,
+      "expected_sha256": null,
+      "expected_git_blob_sha1": "4e1cc1cd85599ce0b47fd0a746af188fe4043ff2",
+      "dest": "runtime/models/motus/initialization/native/wan/google/umt5-xxl/tokenizer_config.json"
+    }
+  ]
+}

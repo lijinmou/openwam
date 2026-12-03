@@ -1,0 +1,218 @@
+{
+  "motus": {
+    "2": {
+      "engine": "motus_zero2_no_offload",
+      "gpu_seconds_per_sample": 0.2982102813720703,
+      "slowest_rank_step_ms": [
+        2387.51025390625,
+        2383.854248046875,
+        2397.79931640625,
+        2374.377197265625
+      ],
+      "effective_engine_config": {
+        "bf16": {
+          "enabled": true
+        },
+        "train_micro_batch_size_per_gpu": 8,
+        "train_batch_size": 128,
+        "gradient_accumulation_steps": 1,
+        "zero_optimization": {
+          "stage": 2,
+          "overlap_comm": true,
+          "contiguous_gradients": true,
+          "sub_group_size": 1000000000.0,
+          "reduce_scatter": true,
+          "reduce_bucket_size": 25000000,
+          "allgather_bucket_size": 25000000
+        },
+        "steps_per_print": {
+          "nonfinite_float": "+Infinity"
+        },
+        "fp16": {
+          "enabled": false
+        },
+        "zero_allow_untested_optimizer": true
+      },
+      "profile": {
+        "rank": 0,
+        "profiled_updates": 1,
+        "collective_kernel_count": 487,
+        "allgather_kernel_count": 236,
+        "allgather_p50_us": 415.3015000000596,
+        "allgather_kernel_sum_ms": 99.9499970000023,
+        "collective_union_ms": 311.1658910000038,
+        "compute_kernel_union_ms": 1858.398551999968,
+        "collective_overlaps_noncomm_kernel_ms": 16.43293264062322,
+        "collective_outside_noncomm_kernel_ms": 294.7329583593806,
+        "collective_overlap_fraction": 0.05281084179185636
+      }
+    },
+    "3": {
+      "engine": "motus_zero3_no_offload",
+      "gpu_seconds_per_sample": 0.597466796875,
+      "slowest_rank_step_ms": [
+        4760.1015625,
+        4944.13427734375,
+        4799.3671875,
+        4687.716796875
+      ],
+      "effective_engine_config": {
+        "bf16": {
+          "enabled": true
+        },
+        "train_micro_batch_size_per_gpu": 8,
+        "train_batch_size": 128,
+        "gradient_accumulation_steps": 1,
+        "zero_optimization": {
+          "stage": 3,
+          "overlap_comm": true,
+          "contiguous_gradients": true,
+          "sub_group_size": 1000000000.0,
+          "reduce_scatter": true,
+          "reduce_bucket_size": 25000000,
+          "allgather_bucket_size": 25000000,
+          "stage3_param_persistence_threshold": 100000,
+          "stage3_prefetch_bucket_size": 25000000,
+          "stage3_max_live_parameters": 100000000,
+          "stage3_max_reuse_distance": 0,
+          "stage3_gather_16bit_weights_on_model_save": false
+        },
+        "steps_per_print": {
+          "nonfinite_float": "+Infinity"
+        },
+        "fp16": {
+          "enabled": false
+        },
+        "zero_allow_untested_optimizer": true
+      },
+      "profile": {
+        "rank": 0,
+        "profiled_updates": 1,
+        "collective_kernel_count": 2353,
+        "allgather_kernel_count": 2106,
+        "allgather_p50_us": 205.76049999985844,
+        "allgather_kernel_sum_ms": 598.8400840000024,
+        "collective_union_ms": 777.6563190000044,
+        "compute_kernel_union_ms": 1879.4884876640372,
+        "collective_overlaps_noncomm_kernel_ms": 32.9205732304772,
+        "collective_outside_noncomm_kernel_ms": 744.7357457695272,
+        "collective_overlap_fraction": 0.0423330620817305
+      }
+    }
+  },
+  "openwam": {
+    "2": {
+      "engine": "openwam_native_zero2",
+      "gpu_seconds_per_sample": 0.2541436996459961,
+      "slowest_rank_step_ms": [
+        2032.6065673828125,
+        2033.692626953125,
+        2031.004150390625,
+        2040.7044677734375
+      ],
+      "effective_engine_config": {
+        "train_batch_size": 128,
+        "train_micro_batch_size_per_gpu": 8,
+        "gradient_accumulation_steps": 1,
+        "zero_optimization": {
+          "stage": 2,
+          "offload_optimizer": {
+            "device": "none",
+            "nvme_path": null
+          },
+          "offload_param": {
+            "device": "none",
+            "nvme_path": null
+          },
+          "stage3_gather_16bit_weights_on_model_save": false,
+          "overlap_comm": true,
+          "contiguous_gradients": true,
+          "reduce_bucket_size": 25000000,
+          "allgather_bucket_size": 25000000
+        },
+        "gradient_clipping": 1.0,
+        "steps_per_print": {
+          "nonfinite_float": "+Infinity"
+        },
+        "bf16": {
+          "enabled": true
+        },
+        "fp16": {
+          "enabled": false
+        },
+        "zero_allow_untested_optimizer": true
+      },
+      "profile": {
+        "rank": 0,
+        "profiled_updates": 1,
+        "collective_kernel_count": 520,
+        "allgather_kernel_count": 241,
+        "allgather_p50_us": 416.1219999999739,
+        "allgather_kernel_sum_ms": 101.54554899999965,
+        "collective_union_ms": 319.13247099999955,
+        "compute_kernel_union_ms": 1536.6255819999692,
+        "collective_overlaps_noncomm_kernel_ms": 1.221087046874345,
+        "collective_outside_noncomm_kernel_ms": 317.9113839531252,
+        "collective_overlap_fraction": 0.003826270147465962
+      }
+    },
+    "3": {
+      "engine": "openwam_zero3_no_offload",
+      "gpu_seconds_per_sample": 0.42151011657714843,
+      "slowest_rank_step_ms": [
+        3380.9892578125,
+        3363.172607421875,
+        3285.310546875,
+        3399.293212890625
+      ],
+      "effective_engine_config": {
+        "train_batch_size": 128,
+        "train_micro_batch_size_per_gpu": 8,
+        "gradient_accumulation_steps": 1,
+        "zero_optimization": {
+          "stage": 3,
+          "offload_optimizer": {
+            "device": "none",
+            "nvme_path": null
+          },
+          "offload_param": {
+            "device": "none",
+            "nvme_path": null
+          },
+          "stage3_gather_16bit_weights_on_model_save": false,
+          "overlap_comm": true,
+          "contiguous_gradients": true,
+          "reduce_bucket_size": 25000000,
+          "stage3_param_persistence_threshold": 100000,
+          "stage3_prefetch_bucket_size": 25000000,
+          "stage3_max_live_parameters": 100000000,
+          "stage3_max_reuse_distance": 0
+        },
+        "gradient_clipping": 1.0,
+        "steps_per_print": {
+          "nonfinite_float": "+Infinity"
+        },
+        "bf16": {
+          "enabled": true
+        },
+        "fp16": {
+          "enabled": false
+        },
+        "zero_allow_untested_optimizer": true
+      },
+      "profile": {
+        "rank": 0,
+        "profiled_updates": 1,
+        "collective_kernel_count": 1801,
+        "allgather_kernel_count": 1526,
+        "allgather_p50_us": 201.1589999999851,
+        "allgather_kernel_sum_ms": 422.63846700001193,
+        "collective_union_ms": 544.4722980000034,
+        "compute_kernel_union_ms": 1588.1598045624141,
+        "collective_overlaps_noncomm_kernel_ms": 20.647789058594753,
+        "collective_outside_noncomm_kernel_ms": 523.8245089414087,
+        "collective_overlap_fraction": 0.037922570412562334
+      }
+    }
+  }
+}

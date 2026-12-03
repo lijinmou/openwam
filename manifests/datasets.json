@@ -1,0 +1,156 @@
+{
+  "models": {
+    "motus": {
+      "files": [
+        {
+          "path": "dataset/adjust_bottle/aloha-agilex_clean_50.zip",
+          "bytes": 298659710,
+          "repo": "TianxingChen/RoboTwin2.0",
+          "revision": "3dc3b798668feb99ac61cc9086d84cbcc3d79186",
+          "expected_sha256": "5554b6b30e37c6ed2f0bbc48079e8ad79d9512e9d4f910a5e71b0d5ad8fbe50e",
+          "expected_git_blob_sha1": "50d380b9c6a4dc5921a6ff9816ddc669c54e9d36"
+        },
+        {
+          "path": "dataset/handover_block/aloha-agilex_clean_50.zip",
+          "bytes": 546033461,
+          "repo": "TianxingChen/RoboTwin2.0",
+          "revision": "3dc3b798668feb99ac61cc9086d84cbcc3d79186",
+          "expected_sha256": "7e9e7145c3f1a4093d7a24a44dc5c0b1af2ccc551c3bc8e50d7bdde824da4947",
+          "expected_git_blob_sha1": "a0242d6e9f80c21aa4644c81a55b8f7492dfd952"
+        },
+        {
+          "path": "dataset/blocks_ranking_rgb/aloha-agilex_clean_50.zip",
+          "bytes": 927813070,
+          "repo": "TianxingChen/RoboTwin2.0",
+          "revision": "3dc3b798668feb99ac61cc9086d84cbcc3d79186",
+          "expected_sha256": "3752a61e42081ce64e3d3d76b5634836904bced29007b6cec8f3bfa12b4d6387",
+          "expected_git_blob_sha1": "c38d14a14a50b3bafe2b7a7dd4c243def5a234d4"
+        }
+      ]
+    },
+    "openwam": {
+      "files": [
+        {
+          "path": "data/RoboDojo/build_tower/arx_x5/data/episode_0000001.hdf5",
+          "bytes": 664934997,
+          "repo": "RoboDojo-Benchmark/RoboDojo",
+          "revision": "cefcfbbf2497103fe46b99039dbd381976fe4a42",
+          "expected_sha256": "e5cd206e182bc736a55eca1d08bb6a2f5179d99819c1cfd0e075f902b10a10bb",
+          "expected_git_blob_sha1": "663974b37a988b740217e573d52855f2e9a54f21"
+        },
+        {
+          "path": "data/RoboDojo/build_tower/arx_x5/data/episode_0000002.hdf5",
+          "bytes": 740094617,
+          "repo": "RoboDojo-Benchmark/RoboDojo",
+          "revision": "cefcfbbf2497103fe46b99039dbd381976fe4a42",
+          "expected_sha256": "89ca1e1d37c98cb00017c8947271695067dc7a49d97441f3484dc1b96fefa037",
+          "expected_git_blob_sha1": "a8e2785e6b0840ea8656215adff566fdd8a3b491"
+        },
+        {
+          "path": "data/RoboDojo/build_tower/arx_x5/data/episode_0000003.hdf5",
+          "bytes": 736460687,
+          "repo": "RoboDojo-Benchmark/RoboDojo",
+          "revision": "cefcfbbf2497103fe46b99039dbd381976fe4a42",
+          "expected_sha256": "993adf8a0c9623f7a456e0068bda25d29843ce7cd7fc4c13adfdb2a59171d4d7",
+          "expected_git_blob_sha1": "379af445851c38091b5a1aedd95db26e7cd5c087"
+        },
+        {
+          "path": "data/RoboDojo/build_tower/arx_x5/data/episode_0000004.hdf5",
+          "bytes": 741592862,
+          "repo": "RoboDojo-Benchmark/RoboDojo",
+          "revision": "cefcfbbf2497103fe46b99039dbd381976fe4a42",
+          "expected_sha256": "e84db851a941332cf6ca148f0a44357197757e713b1a97ba6612127529602d75",
+          "expected_git_blob_sha1": "21711e99fd9aa926fa9197e171be7d07565ae7a1"
+        },
+        {
+          "path": "data/RoboDojo/build_tower/arx_x5/data/episode_0000005.hdf5",
+          "bytes": 733612436,
+          "repo": "RoboDojo-Benchmark/RoboDojo",
+          "revision": "cefcfbbf2497103fe46b99039dbd381976fe4a42",
+          "expected_sha256": "3d60936f78bf8ffa761b91f95f362ba496c297ee7e39d0ca040fc4b62b90dac2",
+          "expected_git_blob_sha1": "7b8f8ae5fc39a1e398a0af19e97b20cafa22cfbb"
+        },
+        {
+          "path": "data/RoboDojo/classify_objects/arx_x5/data/episode_0000001.hdf5",
+          "bytes": 637117707,
+          "repo": "RoboDojo-Benchmark/RoboDojo",
+          "revision": "cefcfbbf2497103fe46b99039dbd381976fe4a42",
+          "expected_sha256": "fec9a588d2bb858c7e92ae385d92df7f1edbbc195fffa9e3565b5bc1335d8d36",
+          "expected_git_blob_sha1": "9679b386e62feebce24d2064a9371af0f9bc8062"
+        },
+        {
+          "path": "data/RoboDojo/classify_objects/arx_x5/data/episode_0000002.hdf5",
+          "bytes": 1133432611,
+          "repo": "RoboDojo-Benchmark/RoboDojo",
+          "revision": "cefcfbbf2497103fe46b99039dbd381976fe4a42",
+          "expected_sha256": "e56bcbf7f8c03c56c9376c3ba145eeddf6277e5f3f9125e5afddf6f25952e4b2",
+          "expected_git_blob_sha1": "d9bd6d3e31e4b21c64492be593bdef6f513b57dc"
+        },
+        {
+          "path": "data/RoboDojo/classify_objects/arx_x5/data/episode_0000003.hdf5",
+          "bytes": 821660133,
+          "repo": "RoboDojo-Benchmark/RoboDojo",
+          "revision": "cefcfbbf2497103fe46b99039dbd381976fe4a42",
+          "expected_sha256": "1af34411efe70d8a5732de5b8c1933e7533b851c5767e628802f1f5705036fc0",
+          "expected_git_blob_sha1": "7d84b888d666520da1c98ef3a311189ffc19a78c"
+        },
+        {
+          "path": "data/RoboDojo/classify_objects/arx_x5/data/episode_0000004.hdf5",
+          "bytes": 778425113,
+          "repo": "RoboDojo-Benchmark/RoboDojo",
+          "revision": "cefcfbbf2497103fe46b99039dbd381976fe4a42",
+          "expected_sha256": "fd77279454fcc47af0e9f7a71d9a2edb4b7aabc3aa9f00a6f713b24766361d3f",
+          "expected_git_blob_sha1": "d15b0581d02f077d5333530a18eeea5fc27a2247"
+        },
+        {
+          "path": "data/RoboDojo/classify_objects/arx_x5/data/episode_0000005.hdf5",
+          "bytes": 1052727899,
+          "repo": "RoboDojo-Benchmark/RoboDojo",
+          "revision": "cefcfbbf2497103fe46b99039dbd381976fe4a42",
+          "expected_sha256": "8d511383db8f4be75cf499275a385ad814a04c34671f97899b91326b6e987f77",
+          "expected_git_blob_sha1": "b665207945ad4fbdb3756cd36d2b9eea893fdf12"
+        },
+        {
+          "path": "data/RoboDojo/cover_blocks/arx_x5/data/episode_0000001.hdf5",
+          "bytes": 492969212,
+          "repo": "RoboDojo-Benchmark/RoboDojo",
+          "revision": "cefcfbbf2497103fe46b99039dbd381976fe4a42",
+          "expected_sha256": "70f307b9d958efe04ebb911621c2f8924769a5bfb98730d8f794279888650bd0",
+          "expected_git_blob_sha1": "089aeccfe6d13ace8fce3f88f6bd2205abaa9fb5"
+        },
+        {
+          "path": "data/RoboDojo/cover_blocks/arx_x5/data/episode_0000002.hdf5",
+          "bytes": 491410915,
+          "repo": "RoboDojo-Benchmark/RoboDojo",
+          "revision": "cefcfbbf2497103fe46b99039dbd381976fe4a42",
+          "expected_sha256": "26f54e0b36d0c33288f54032fa2e888cb493a42da02a94d82d864e800ca218e9",
+          "expected_git_blob_sha1": "27a7976d849cba068ae4281788bf1bf53c842718"
+        },
+        {
+          "path": "data/RoboDojo/cover_blocks/arx_x5/data/episode_0000003.hdf5",
+          "bytes": 499495496,
+          "repo": "RoboDojo-Benchmark/RoboDojo",
+          "revision": "cefcfbbf2497103fe46b99039dbd381976fe4a42",
+          "expected_sha256": "ae15f2231e11eef6d52185f2d586b0f833d13ff0b566d41f65c86c1af799e086",
+          "expected_git_blob_sha1": "8e1cda5ee7cb6bc8139cc39ef5504ca5990e7a49"
+        },
+        {
+          "path": "data/RoboDojo/cover_blocks/arx_x5/data/episode_0000004.hdf5",
+          "bytes": 500085694,
+          "repo": "RoboDojo-Benchmark/RoboDojo",
+          "revision": "cefcfbbf2497103fe46b99039dbd381976fe4a42",
+          "expected_sha256": "17a33b80b004c8791c0e4939065329906d4afb001b1e79af049756f8a99912d4",
+          "expected_git_blob_sha1": "533c73786e85c494054831dff78d586a47fdfcbc"
+        },
+        {
+          "path": "data/RoboDojo/cover_blocks/arx_x5/data/episode_0000005.hdf5",
+          "bytes": 495814790,
+          "repo": "RoboDojo-Benchmark/RoboDojo",
+          "revision": "cefcfbbf2497103fe46b99039dbd381976fe4a42",
+          "expected_sha256": "121326ea35404cf2ed3a58e75daa03057decfff822137107a0cd713a9d11d82d",
+          "expected_git_blob_sha1": "395c4ead9d9b16e40cfdef28b33b16cbbf94607b"
+        }
+      ]
+    }
+  }
+}

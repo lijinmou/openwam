@@ -1,0 +1,107 @@
+[
+  {
+    "sample_id": "8",
+    "native_index": 6323,
+    "episode": "@ROOT@/datasets/openwam/classify_objects/arx_x5/data/episode_0000004.hdf5",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "11",
+    "native_index": 8644,
+    "episode": "@ROOT@/datasets/openwam/cover_blocks/arx_x5/data/episode_0000002.hdf5",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "7",
+    "native_index": 5397,
+    "episode": "@ROOT@/datasets/openwam/classify_objects/arx_x5/data/episode_0000003.hdf5",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "12",
+    "native_index": 9181,
+    "episode": "@ROOT@/datasets/openwam/cover_blocks/arx_x5/data/episode_0000003.hdf5",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "6",
+    "native_index": 4360,
+    "episode": "@ROOT@/datasets/openwam/classify_objects/arx_x5/data/episode_0000002.hdf5",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "3",
+    "native_index": 2187,
+    "episode": "@ROOT@/datasets/openwam/build_tower/arx_x5/data/episode_0000004.hdf5",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "2",
+    "native_index": 1457,
+    "episode": "@ROOT@/datasets/openwam/build_tower/arx_x5/data/episode_0000003.hdf5",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "13",
+    "native_index": 9728,
+    "episode": "@ROOT@/datasets/openwam/cover_blocks/arx_x5/data/episode_0000004.hdf5",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "9",
+    "native_index": 7108,
+    "episode": "@ROOT@/datasets/openwam/classify_objects/arx_x5/data/episode_0000005.hdf5",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "0",
+    "native_index": 0,
+    "episode": "@ROOT@/datasets/openwam/build_tower/arx_x5/data/episode_0000001.hdf5",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "1",
+    "native_index": 727,
+    "episode": "@ROOT@/datasets/openwam/build_tower/arx_x5/data/episode_0000002.hdf5",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "4",
+    "native_index": 2919,
+    "episode": "@ROOT@/datasets/openwam/build_tower/arx_x5/data/episode_0000005.hdf5",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "5",
+    "native_index": 3645,
+    "episode": "@ROOT@/datasets/openwam/classify_objects/arx_x5/data/episode_0000001.hdf5",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "14",
+    "native_index": 10276,
+    "episode": "@ROOT@/datasets/openwam/cover_blocks/arx_x5/data/episode_0000005.hdf5",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  },
+  {
+    "sample_id": "10",
+    "native_index": 8104,
+    "episode": "@ROOT@/datasets/openwam/cover_blocks/arx_x5/data/episode_0000001.hdf5",
+    "frame": 0,
+    "source_sha256": "59589cc9c4cada45847d3178d5f536265f84674211f2e060f5a3065a56355b60"
+  }
+]

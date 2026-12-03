@@ -1,0 +1,5 @@
+-r common.txt
+modelscope==1.39.1
+protobuf==6.33.6
+tokenizers==0.23.3
+transformers==5.19.0
