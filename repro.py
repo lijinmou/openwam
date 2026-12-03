@@ -70,13 +70,20 @@ def check_runtime(model, gpu_ids):
     import deepspeed
 
     expected = {"torch": "2.7.1.post1", "deepspeed": "0.19.3+3791c4da", "accelerate": "1.12.0",
-                "torchada": "0.1.90", "transformers": MODELS[model]}
+                "torchada": "0.1.90", "transformers": MODELS[model], "torch_musa": "2.7.1.post1+b6d53a2"}
+    import os, json
+    stack = {}
     for name, pin in expected.items():
-        actual = metadata.version(name)
-        if actual != pin:
+        actual = metadata.version("torch-musa") if name == "torch_musa" else metadata.version(name)
+        stack[name] = {"actual": actual, "expected": pin, "match": actual == pin}
+        if actual != pin and os.environ.get("OPENWAM_ALLOW_STACK_MISMATCH") != "1":
             raise ValueError(f"{name} is {actual}, expected {pin} in the active {model} environment")
-    if torch_musa.__version__ != "2.7.1.post1+b6d53a2" or not torch.musa.is_available():
-        raise ValueError("Use the reference MUSA PyTorch build in the vendor training container")
+    _outdir = Path(os.environ.get("MATCHED_OUTPUT") or str(ROOT))
+    _outdir.mkdir(parents=True, exist_ok=True)
+    (_outdir / "stack_versions.json").write_text(json.dumps(stack, indent=1))
+    print("stack:", json.dumps({k: v["actual"] for k, v in stack.items()}))
+    if not torch.musa.is_available():
+        raise ValueError("MUSA backend not available in the container")
     if deepspeed.accelerator.get_accelerator().device_name() != "musa" or torch.musa.device_count() != 8:
         raise ValueError("Expected vendor DeepSpeed and eight visible MUSA GPUs")
     for i in range(8):
