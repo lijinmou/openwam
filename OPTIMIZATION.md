@@ -155,10 +155,14 @@ ReduceScatter 从 121 ms 升到 182 ms。也就是说跨机新增的时间基本
 | 2 | 2026-12-04 | `OPENWAM_ZERO3_PACK_PERSIST_ALLGATHER=1` | 持久参数回收：按 (进程组, dtype, shard 大小) 分组后每组一次 AllGather | DS `_post_step` 对 1038 个持久小参数逐个 AllGather（双机 185 ms，纯 latency）；改为分组合并成少量 AllGather，再用一次 transpose-copy 还原每个参数的连续布局，不再产生逐参数 copy kernel | **2702.1** | **−10.2%** | grad_norm 8 步完全一致；loss 最大绝对差 1.05e−4（相对 3.3e−5） | 接受 |
 | 3 | 2026-12-04 | `OPENWAM_ZERO3_PREFETCH_BUCKET=100000000`、`OPENWAM_ZERO3_MAX_LIVE_PARAMS=500000000`、`OPENWAM_ZERO3_REDUCE_BUCKET=100000000` | 放大 ZeRO-3 预取/常驻/规约分桶 | 把每次参数 AllGather 从约 48 MB 提到约 192 MB、梯度 ReduceScatter 从约 50 MB 提到约 192 MB，collective 次数和分片 churn 同步下降；常驻参数上限提到 1 GB，减少 forward 中 partition↔gather 往返 | **2377.8**（累计 A+B+D） | −4.8%（对比 A+B 的 2497.4） | grad_norm 完全一致；loss 最大绝对差 1.4e−4（相对 4.4e−5） | 接受 |
 | 4 | 2026-12-04 | `OPENWAM_FAST_VIDEO_PREPROCESS=1` | 视频帧预处理：整段 uint8 搬运 + GPU 上转换/缩放 | 原来每步对 264 帧逐帧 `PIL→float32→H2D` 再 `cat`；改为一次 `np.stack`（uint8，字节量 1/4）、一次 H2D、一次 `uint8→bf16` 转换与缩放。uint8 在 0–255 内被 bf16 精确表示，结果与逐帧 float32 路径逐位一致 | **2317.4**（累计 A+B+C+D） | −2.5%（对比 2377.8） | grad_norm 完全一致；loss 最大绝对差 1.6e−5 | 接受 |
+| 5 | 2026-12-04 | `MCCL_IB_QPS_PER_CONNECTION=4`、`MCCL_MIN_NCHANNELS=8`、`MCCL_MAX_NCHANNELS=16` | MCCL 通道/QP 调参 | 试图用更多 channel 和 QP 提高跨机 collective 带宽 | 2391.8（累计 A+B+C+D） | **+3.2%**（对比 2317.4） | grad_norm 一致 | **拒绝**：更慢，已回退 |
 
 > 从记录 3 起，P50 是「叠加在该条之前所有已接受优化之上」的累计值，括号里给出对比基准；
 > 记录 1、2 是相对开箱的单项值。每条记录都对应一个可用环境变量开关的改动，
 > 默认（不设环境变量）行为与开箱完全一致；loss/grad_norm 偏差超过 1% 的改动必须回退到 main 并记录「拒绝」。
+
+> 记录 5 是唯一一次被拒绝的尝试：MCCL 通道/QP 调大后 P50 反而 +3.2%，说明当前 16 卡
+> all-gather/reduce-scatter 更适合默认的通道数；`OPENWAM_MCCL_EXTRA` 透传开关保留在 `repro.py` 里供后续实验。
 
 > 记录 2 的第一版实现（打包后逐 rank、逐参数 copy 回 `param.data`）产生了 1.6 万个小 copy kernel，
 > 把 optimizer 阶段从 360 ms 拖到 433 ms、P50 变成 3086.4 ms，已放弃；表中是分组 + 一次

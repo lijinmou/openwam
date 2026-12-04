@@ -153,6 +153,11 @@ def run(args):
                "data_config_sha256": sha256(config.read_bytes()).hexdigest()})
 
     env = {k: v for k, v in os.environ.items() if not k.startswith(("NCCL_", "MCCL_", "NEW_MODEL_"))}
+    # Opt-in communication experiments: names listed in OPENWAM_MCCL_EXTRA are
+    # forwarded from the launcher (the fixed settings below still win on clash).
+    for _name in filter(None, (x.strip() for x in os.environ.get("OPENWAM_MCCL_EXTRA", "").split(","))):
+        if _name.startswith("MCCL_") and _name in os.environ:
+            env[_name] = os.environ[_name]
     env.update(
         PYTHONPATH=os.pathsep.join((str(TOOLS), str(SOURCE))), PYTHONNOUSERSITE="1", PYTHONUNBUFFERED="1",
         PYTHONDONTWRITEBYTECODE="1", HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
