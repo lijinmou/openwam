@@ -122,6 +122,50 @@ class Packet:
         return self
 
 
+class WorkerFrame:
+    """uint8 frame decoded in the dataloader worker.
+
+    Mimics the PIL attributes the harness hashes (``mode``/``size``/``tobytes``)
+    so the warmup digest is byte-identical, while ``.array`` lets the video
+    preprocessor stack the whole clip in one transfer.
+    """
+
+    __slots__ = ("array", "mode", "size")
+
+    def __init__(self, array):
+        self.array = array
+        self.mode = "RGB"
+        self.size = (int(array.shape[1]), int(array.shape[0]))
+
+    def tobytes(self):
+        return self.array.tobytes()
+
+    def __array__(self, dtype=None, copy=None):
+        import numpy as np
+        return self.array if dtype is None else np.asarray(self.array, dtype=dtype)
+
+
+def worker_frames_enabled():
+    import os
+    return os.environ.get("OPENWAM_WORKER_FRAMES") == "1"
+
+
+def capture_video_frames(sample):
+    """Replace a sample's PIL clip with worker-side uint8 frame references."""
+    import numpy as np
+    video = sample.get("video")
+    if not isinstance(video, (list, tuple)) or not video:
+        return sample
+    first = video[0]
+    if isinstance(first, WorkerFrame) or hasattr(first, "detach"):
+        return sample
+    if not hasattr(first, "size") or not hasattr(first, "tobytes"):
+        return sample
+    sample["video"] = [frame if isinstance(frame, WorkerFrame) else WorkerFrame(np.asarray(frame))
+                       for frame in video]
+    return sample
+
+
 class ProfiledDataset:
     def __init__(self, base, buffer, rank, enabled):
         self.base, self.buffer, self.rank, self.enabled = base, buffer, rank, enabled
@@ -143,6 +187,8 @@ class ProfiledDataset:
                     sample = getter(index)
                 if sample is None:
                     raise ValueError("Native loader returned None; never shrink a replay batch")
+                if worker_frames_enabled():
+                    sample = capture_video_frames(sample)
                 result.append((sample_id, sample))
             return result
 
