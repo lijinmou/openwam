@@ -13,6 +13,7 @@ import os
 TEXT_EMBED_CACHE = "OPENWAM_TEXT_EMBED_CACHE"
 PACK_PERSISTENT_ALLGATHER = "OPENWAM_ZERO3_PACK_PERSIST_ALLGATHER"
 FAST_VIDEO_PREPROCESS = "OPENWAM_FAST_VIDEO_PREPROCESS"
+VAE_SPLIT = "OPENWAM_VAE_SPLIT"
 
 
 def _on(name):
@@ -99,6 +100,34 @@ def install_fast_video_preprocess():
 
     module._preprocess_video_native = preprocess_video
     module._openwam_fast_preprocess_installed = True
+
+
+def install_vae_split():
+    """Encode the frozen VAE in smaller sub-batches.
+
+    The Wan VAE feature cache makes a batch-8 encode the peak-memory phase; when
+    the allocator has to grow/synchronize it, every later layer call blocks the
+    host for its full GPU time.  Sub-batches keep the values bit-identical (the
+    VAE has no cross-sample ops) while lowering peak memory by the split factor.
+    """
+    import torch
+    module = _encode_module()
+    if getattr(module, "_openwam_vae_split", False):
+        return
+    split = int(os.environ.get(VAE_SPLIT, "0"))
+    if split <= 1:
+        return
+    original = module.encode_video
+
+    def encode_video(video_tensor, *, vae, encoder=None):
+        if encoder is not None or video_tensor.shape[0] <= split:
+            return original(video_tensor, vae=vae, encoder=encoder)
+        parts = [original(video_tensor[i:i + split], vae=vae, encoder=encoder)
+                 for i in range(0, video_tensor.shape[0], split)]
+        return torch.cat(parts, dim=0)
+
+    module.encode_video = encode_video
+    module._openwam_vae_split = True
 
 
 def install_packed_persistent_allgather():
@@ -225,5 +254,7 @@ def install_perf_options(model=None):
         install_text_embed_cache()
     if _on(FAST_VIDEO_PREPROCESS):
         install_fast_video_preprocess()
+    if _on(VAE_SPLIT):
+        install_vae_split()
     if _on(PACK_PERSISTENT_ALLGATHER):
         install_packed_persistent_allgather()
