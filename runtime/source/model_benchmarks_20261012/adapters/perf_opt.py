@@ -179,9 +179,48 @@ def install_prepare_timer(model):
     atexit.register(dump)
 
 
+def install_prepare_detail(model):
+    """Diagnostic: split ``prepare_inputs`` into frame, VAE and text segments."""
+    import atexit
+    import json
+    import time
+    module = _encode_module()
+    if getattr(module, "_openwam_prepare_detail", False):
+        return
+    records = {}
+
+    def wrap(name):
+        original = getattr(module, name)
+        bucket = records.setdefault(name, [])
+        def timed(*args, **kwargs):
+            start = time.monotonic()
+            result = original(*args, **kwargs)
+            bucket.append(round((time.monotonic() - start) * 1000.0, 2))
+            return result
+        setattr(module, name, timed)
+
+    for name in ("preprocess_video", "encode_video", "encode_text"):
+        wrap(name)
+
+    def dump():
+        import os
+        output = os.environ.get("MATCHED_OUTPUT")
+        if not output:
+            return
+        try:
+            with open(os.path.join(output, "prepare_detail.json"), "w") as handle:
+                json.dump(records, handle)
+        except Exception:
+            pass
+
+    module._openwam_prepare_detail = True
+    atexit.register(dump)
+
+
 def install_perf_options(model=None):
     if model is not None and _on("OPENWAM_PREPARE_TIMER"):
         install_prepare_timer(model)
+        install_prepare_detail(model)
     if _on(TEXT_EMBED_CACHE):
         install_text_embed_cache()
     if _on(FAST_VIDEO_PREPROCESS):
