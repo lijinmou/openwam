@@ -15,6 +15,7 @@ PACK_PERSISTENT_ALLGATHER = "OPENWAM_ZERO3_PACK_PERSIST_ALLGATHER"
 FAST_VIDEO_PREPROCESS = "OPENWAM_FAST_VIDEO_PREPROCESS"
 VAE_SPLIT = "OPENWAM_VAE_SPLIT"
 KEEP_GATHERED = "OPENWAM_ZERO3_KEEP_GATHERED"
+VAE_GRAPH = "OPENWAM_VAE_GRAPH"
 
 
 def _on(name):
@@ -129,6 +130,71 @@ def install_vae_split():
 
     module.encode_video = encode_video
     module._openwam_vae_split = True
+
+
+_VAE_GRAPHS = {}
+
+
+class _VaeGraph:
+    """Replay the frozen VAE encode as one captured MUSA graph.
+
+    The VAE path blocks the host on allocator growth between its 9 temporal
+    chunks; a graph keeps the same kernels and memory pool with a single replay,
+    so the wall time drops to the graph's GPU time and no math changes.
+    """
+
+    def __init__(self, vae, sample, device):
+        import torch
+        self.vae = vae
+        self.device = device
+        self.static_in = torch.empty_like(sample)
+        self.static_in.copy_(sample)
+        warmup = torch.cuda.Stream()
+        warmup.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(warmup):
+            for _ in range(3):
+                self.vae.batch_encode(self.static_in, device=device)
+        torch.cuda.current_stream().wait_stream(warmup)
+        torch.cuda.synchronize()
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph):
+            self.static_out = self.vae.batch_encode(self.static_in, device=device)
+        self.shape = tuple(sample.shape)
+        self.dtype = sample.dtype
+
+    def run(self, tensor):
+        self.static_in.copy_(tensor)
+        self.graph.replay()
+        return self.static_out.clone()
+
+
+def _vae_graph_encode(original):
+    def encode_video(video_tensor, *, vae, encoder=None):
+        import torch
+        if encoder is not None or video_tensor.dim() != 5 or not video_tensor.is_cuda:
+            return original(video_tensor, vae=vae, encoder=encoder)
+        key = (tuple(video_tensor.shape), video_tensor.dtype, video_tensor.device.index)
+        runner = _VAE_GRAPHS.get(key, "missing")
+        if runner == "missing":
+            try:
+                runner = _VaeGraph(vae, video_tensor, torch.device(video_tensor.device))
+                _VAE_GRAPHS[key] = runner
+            except Exception as error:
+                _VAE_GRAPHS[key] = False
+                print(f"OPENWAM_VAE_GRAPH fallback: {error!r}"[:400], flush=True)
+                return original(video_tensor, vae=vae, encoder=encoder)
+        if runner is False:
+            return original(video_tensor, vae=vae, encoder=encoder)
+        return runner.run(video_tensor)
+    return encode_video
+
+
+def install_vae_graph():
+    module = _encode_module()
+    if getattr(module, "_openwam_vae_graph", False):
+        return
+    module.encode_video = _vae_graph_encode(module.encode_video)
+    module._openwam_vae_graph = True
 
 
 def install_zero3_keep_gathered():
@@ -283,5 +349,7 @@ def install_perf_options(model=None):
         install_vae_split()
     if _on(KEEP_GATHERED):
         install_zero3_keep_gathered()
+    if _on(VAE_GRAPH):
+        install_vae_graph()
     if _on(PACK_PERSISTENT_ALLGATHER):
         install_packed_persistent_allgather()
