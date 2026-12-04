@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import math
+import os
 
 from .contract import OPENWAM_ZERO_ENGINES, canonical_sha, file_sha
 
@@ -22,6 +23,29 @@ ZERO3_OVERRIDES = {
     'stage3_max_reuse_distance': 0,
     'stage3_gather_16bit_weights_on_model_save': False,
 }
+
+
+def _int_env(name, default):
+    value = os.environ.get(name)
+    return default if value in (None, "") else int(value)
+
+
+def zero3_overrides():
+    """Reviewed ZeRO-3 knobs, overridable one at a time for A/B experiments.
+
+    Every variable is unset by default, so the out-of-the-box config is exactly
+    ``ZERO3_OVERRIDES``.  Values are element counts, matching DeepSpeed.
+    """
+    result = dict(ZERO3_OVERRIDES)
+    result['stage3_param_persistence_threshold'] = _int_env(
+        "OPENWAM_ZERO3_PERSIST_THRESHOLD", result['stage3_param_persistence_threshold'])
+    result['stage3_prefetch_bucket_size'] = _int_env(
+        "OPENWAM_ZERO3_PREFETCH_BUCKET", result['stage3_prefetch_bucket_size'])
+    result['stage3_max_live_parameters'] = _int_env(
+        "OPENWAM_ZERO3_MAX_LIVE_PARAMS", result['stage3_max_live_parameters'])
+    result['stage3_max_reuse_distance'] = _int_env(
+        "OPENWAM_ZERO3_MAX_REUSE_DISTANCE", result['stage3_max_reuse_distance'])
+    return result
 
 
 def zero_config(native, batch, world, stage):
@@ -49,11 +73,11 @@ def zero_config(native, batch, world, stage):
     result['bf16'] = {'enabled': True}
     result['fp16'] = {'enabled': False}
     zero.update(stage=stage, overlap_comm=True, contiguous_gradients=True,
-                reduce_bucket_size=BUCKET_ELEMENTS)
+                reduce_bucket_size=_int_env("OPENWAM_ZERO3_REDUCE_BUCKET", BUCKET_ELEMENTS))
     if stage in (1, 2):
         zero['allgather_bucket_size'] = BUCKET_ELEMENTS
     else:
-        zero.update(ZERO3_OVERRIDES)
+        zero.update(zero3_overrides())
     result['zero_optimization'] = zero
     from .local_sharding import configure
     return configure(result)
