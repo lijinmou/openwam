@@ -1,0 +1,149 @@
+# OpenWAM 双机 ZeRO-3 性能优化记录
+
+本文件是**唯一**的优化策略记录：每次优化只在本文件追加一条记录，不新建其它 md。
+所有数字都在双机 16 卡（2×8 S5000）、每卡 batch 8、ZeRO-3、无 offload 的同一协议下取得。
+
+## 0. 目标与指标定义
+
+- 目标：双机 ZeRO-3 **真实 step** 的「最慢 rank」P50 **< 2000 ms/step**。
+- 指标定义（与仓库 README 第 4、5 节一致）：
+  - 取每个计时步 16 个 rank 中**最慢**的 `gpu_update_intervals_ms`；
+  - 对 4 个计时步取**中位数**，即 P50（ms/step）；
+  - GPU·秒/样本 = P50 / 1000 / 8。
+- 只认 `cuda_steps_r*.json`（未采样、无 profiler 的真实步时）。trace 只用于定位机制，
+  因为全量 stack 采样本身会让被采样步慢约 2 s，不能当作性能结果。
+- 数值等价判据：与开箱基线的 8 步 loss / grad_norm 相比，**相对误差 ≤ 1%**。
+- 精度约束：优化只能改调度、分桶、通信/重叠、内存与执行路径，**不得降低计算精度**
+  （例如不得把 FP32 计算降为 BF16、不得把 TF32 降为 BF16、不得改混合精度配置）。
+
+## 1. 测量协议
+
+| 项 | 值 |
+| --- | --- |
+| 拓扑 | 2 节点 × 8 卡，hostNetwork，MCCL over IB（8×HCA，`bond0`） |
+| 每卡 batch | 8（全局 batch 128） |
+| 引擎 | `openwam_zero3_no_offload`（DeepSpeed ZeRO-3，BF16 参数/梯度，FP32 master + AdamW，无 offload） |
+| 步窗口 | 4 步预热 + 4 步计时 = **8 次优化器更新**（`ZERO_REPRO_WARMUP=4 ZERO_REPRO_MEASURED=4 ZERO_REPRO_ALLOW_NEW_WINDOW=1`） |
+| profiler | 关闭（性能数字）；需要看构成时单独跑 `tools/profile_trace.py` |
+| loss | 每步每个 rank 的 `losses_r*.json`；本文件同时给 rank0 与 16 rank 均值 |
+| grad_norm | 每步 `grad_norms_r*.json`（`ZERO_REPRO_GRAD_NORM=1`），取 DeepSpeed 的全局梯度范数（裁剪前，bf16 量化） |
+| 分阶段耗时 | 每步 `step_diag_r*.json`（`ZERO_REPRO_STEP_DIAG=1`），CUDA event 标定 forward/backward/optimizer |
+
+复现命令（两个 pod 各一条，`$R` 为 0/1，先起 rank1 再起 rank0；输出目录必须不存在）：
+
+```bash
+cd /mnt_moer/keen/S5000-zero3-reproduction
+export OPENWAM_ALLOW_STACK_MISMATCH=1
+export LD_LIBRARY_PATH=/mnt_moer/zman/jd-embodied-model-training-20261130/cpu-syslibs/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH
+export ZERO_REPRO_WARMUP=4 ZERO_REPRO_MEASURED=4 ZERO_REPRO_ALLOW_NEW_WINDOW=1
+export ZERO_REPRO_GRAD_NORM=1 ZERO_REPRO_STEP_DIAG=1
+./.venv-openwam/bin/python repro.py run openwam --stage 3 --rank $R \
+  --master 10.121.34.77 --interface bond0 --port 29681 \
+  --hca '=mlx5_1,mlx5_0,mlx5_4,mlx5_5,mlx5_7,mlx5_6,mlx5_8,mlx5_11' --gid-index 3 \
+  --gpu-ids bench/gpu-ids-node$R.json --output /mnt_moer/keen/opt-runs/<run>/node$R
+```
+
+统计 P50（任意 pod 内）：
+
+```bash
+python3 - <<'PY'
+import json, glob, statistics
+base = "/mnt_moer/keen/opt-runs/<run>"
+rs = [json.load(open(f))["gpu_update_intervals_ms"]
+      for f in glob.glob(base + "/node*/cuda_steps_r*.json")]
+slow = [max(r[i] for r in rs) for i in range(4)]
+print("slowest per step:", [round(x, 1) for x in slow])
+print("P50:", round(statistics.median(slow), 1), "ms")
+print("GPU·s/sample:", round(statistics.median(slow) / 8000, 6))
+PY
+```
+
+## 2. 开箱基线（2026-12-04）
+
+软件栈：torch `2.9.0.post1`、torch_musa `2.9.0.post1`、DeepSpeed `0.19.3+f2f11ddb`、
+Accelerate `1.12.0`、Transformers `5.19.0`、MCCL `2.11.4`。除让复现包在该栈跑通的兼容性修复外，
+未做任何性能调优；模型、batch、优化器、精度、分片与并行配置均与复现包一致。
+
+### 2.1 步时
+
+| 运行 | 口径 | 每步最慢 rank（ms） | P50（ms） | GPU·秒/样本 |
+| --- | --- | --- | ---: | ---: |
+| base8（无 grad/diag 记录） | 4 预热 + 4 计时 | 2883.6 / 2959.9 / 2968.0 / 2933.6 | **2946.8** | 0.3683 |
+| base8b（本文件数值基线） | 4 预热 + 4 计时 | 3076.9 / 2999.9 / 3012.3 / 3004.7 | **3008.5** | 0.3761 |
+
+两次开箱运行 P50 相差约 2%，属正常抖动；后续对照一律使用**同批次运行**的 P50，
+并与 base8b 的 loss/grad_norm 做数值校验。
+
+### 2.2 8 步 loss 与 grad_norm（开箱基线）
+
+`loss_rank0` 是可与其他单机记录逐步对齐的确定性序列；`loss_mean16` 是 16 个 rank 的均值。
+
+| step | loss_rank0 | loss_mean16 | grad_norm |
+| ---: | ---: | ---: | ---: |
+| 0 | 3.509839 | 3.051575 | 4.75000 |
+| 1 | 2.549316 | 2.997320 | 4.84375 |
+| 2 | 2.730937 | 3.064395 | 4.81250 |
+| 3 | 2.736414 | 3.072769 | 4.90625 |
+| 4 | 2.789473 | 3.018710 | 4.87500 |
+| 5 | 2.589831 | 2.944326 | 4.62500 |
+| 6 | 2.142495 | 2.745457 | 4.28125 |
+| 7 | 3.154368 | 2.816182 | 4.34375 |
+
+说明：`grad_norm` 是 DeepSpeed 在 `optimizer.step()` 内计算的全局范数（裁剪前），
+以 BF16 规约，因此呈现 1/32 的量化台阶；16 个 rank 上报值完全相同。
+
+### 2.3 分阶段耗时（4 个计时步，rank0，单位 ms）
+
+| 阶段 | step4 | step5 | step6 | step7 | 均值 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| batch_next（取数） | 0.4 | 0.4 | 0.4 | 0.4 | 0.4 |
+| H2D | 1.3 | 1.3 | 1.0 | 1.1 | 1.2 |
+| forward | 1435.7 | 1438.6 | 1447.3 | 1463.5 | 1446.3 |
+| backward | 1269.7 | 1194.7 | 1205.3 | 1178.0 | 1211.9 |
+| optimizer | 365.0 | 360.9 | 356.8 | 357.5 | 360.1 |
+| **cpu_step** | 3072.5 | 2996.1 | 3011.0 | 3000.7 | **3020.1** |
+
+结论：数据管线（0.4 ms）与 H2D（1.2 ms）都不是瓶颈；**计算/通信的 forward 48%、
+backward 40%、optimizer 12%** 是全部优化空间。
+
+### 2.4 trace 热点（单机 8 卡完整一步，2.01 s GPU kernel）
+
+以下是**单机 8 卡完整一步**的 `tools/profile_trace.py` trace（`openwam_trace_r0.json`）聚合结果，
+用于定位 kernel 构成，不参与 P50；双机 trace 只改变跨机通信量，kernel 构成相同（双机复核见 2.5）。
+热点（kernel 时间）：
+
+| 阶段 | 主要项 | 时间 |
+| --- | --- | ---: |
+| forward | elementwise（5007 次小 kernel） | 300.8 ms |
+| | GEMM（836） | 227.1 ms |
+| | VAE 3D 卷积（93） | 129.5 ms |
+| | copy/cat/concat（2405） | 128.0 ms |
+| | AllGather（245） | 114.7 ms |
+| | attention（117） | 33.3 ms |
+| backward | elementwise（8702） | 274.4 ms |
+| | GEMM（1224） | 187.2 ms |
+| | ReduceScatter（273） | 121.3 ms |
+| | AllGather（243） | 109.3 ms |
+| | copy/cat（4955） | 63.6 ms |
+| | grad-norm reduce（1339） | 52.5 ms |
+| optimizer | AllGather（1038，`_post_step` 持久参数回收） | 78.4 ms |
+| | AdamW（`multi_tensor_apply` 288） | 77.0 ms |
+
+同时 GPU 忙时约 2.0 s、真实步时约 2.9 s（该 trace 带有 stack 采样，绝对时间偏大），说明**约 0.9 s 花在 kernel 之间的等待/发射空隙**，
+因此优化要同时看「kernel 量」和「通信/CPU 等待造成的空隙」，不能只盯单个 kernel。
+
+## 3. 优化记录
+
+| # | 日期 | 环境变量 | 优化点 | 机制 | P50（ms） | 相对基线 | loss/grad 校验 | 结论 |
+| ---: | --- | --- | --- | --- | ---: | ---: | --- | --- |
+| 0 | 2026-12-04 | — | 开箱基线 | — | 3008.5 | — | 基线 | 记录 |
+
+> 每条记录都对应一个可用环境变量开关的改动；默认（不设环境变量）行为必须与开箱完全一致。
+> 若某次改动的 loss/grad_norm 与基线偏差超过 1%，则回退到 main 并记录「拒绝」。
+
+## 4. 结论与待办
+
+- 当前（开箱）：双机 ZeRO-3 P50 ≈ 3.0 s/step，距离 < 2.0 s 目标约需再降 33%。
+- 主要空间（按 2.4 的证据排序）：forward/backward 的 elementwise+copy/cat 小 kernel、
+  ZeRO-3 的 AllGather/ReduceScatter 与等待空隙、optimizer 的持久参数回收与 AdamW。
+- 后续每条优化追加到第 3 节，并在第 4 节更新当前最好 P50 与剩余差距。

@@ -31,6 +31,33 @@ def atomic_json(path, value):
     temporary.replace(path)
 
 
+class _DiagPhase:
+    """Opt-in (ZERO_REPRO_STEP_DIAG=1) per-phase CPU/MUSA timing.
+
+    The default path returns the untouched Phase object, so normal and profiled
+    runs keep exactly the same behaviour and overhead.
+    """
+
+    def __init__(self, inner, sink, step, name):
+        self.inner, self.sink, self.step, self.name = inner, sink, step, name
+
+    def __enter__(self):
+        import torch
+        start = torch.cuda.Event(enable_timing=True)
+        start.record()
+        self.start_event, self.start_ns = start, time.monotonic_ns()
+        return self.inner.__enter__()
+
+    def __exit__(self, *exc):
+        import torch
+        end = torch.cuda.Event(enable_timing=True)
+        end.record()
+        self.sink.append({"step": self.step, "phase": self.name,
+                          "cpu_ms": (time.monotonic_ns() - self.start_ns) / 1e6,
+                          "start_event": self.start_event, "end_event": end})
+        return self.inner.__exit__(*exc)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=tuple(MODEL_REVISIONS), required=True)
@@ -100,6 +127,9 @@ def execute(args):
     if minimal:
         os.environ['NEW_MODEL_COLLECTOR'] = 'minimal'
     sampled_mode = light or detailed
+    step_diag_enabled = os.environ.get("ZERO_REPRO_STEP_DIAG") == "1"
+    grad_norm_enabled = os.environ.get("ZERO_REPRO_GRAD_NORM") == "1"
+    step_diag, grad_norms = [], []
     sampled_steps, sampled_cpu = [], {}
     if sampled_mode:
         from .flops_replay import sample_steps
@@ -197,9 +227,10 @@ def execute(args):
                          args.output_dir, recording_rank, args.profile, defer_capture=detailed)
     events, samples, losses, completions, warmup_hashes = [], [], [], [], []
     def phase(step, name):
-        return Phase(events, recording_rank, step, name, args.profile and not minimal,
-                     record=(not sampled_mode or step >= spec.warmup)
-                            and (not light or name == 'cpu_step'))
+        inner = Phase(events, recording_rank, step, name, args.profile and not minimal,
+                      record=(not sampled_mode or step >= spec.warmup)
+                             and (not light or name == 'cpu_step'))
+        return _DiagPhase(inner, step_diag, step, name) if step_diag_enabled else inner
     io.register_events(args.output_dir, recording_rank, events)
     iterator = io.profile_iterator(loader)
     optimizer_options = {}
@@ -368,6 +399,17 @@ def execute(args):
                             scheduler.step()
                         if engine.global_steps != before + 1:
                             raise RuntimeError("An optimizer update, not a microbatch, must be one step")
+                if grad_norm_enabled:
+                    # native_zero wraps the DeepSpeed engine, so read the inner one.
+                    inner = getattr(engine, "engine", engine)
+                    try:
+                        value = inner.get_global_grad_norm()
+                    except Exception:
+                        value = None
+                    if value is None:
+                        optimizer = getattr(inner, "optimizer", None)
+                        value = getattr(optimizer, "_global_grad_norm", None) if optimizer is not None else None
+                    grad_norms.append(None if value is None else float(value))
                 if not sampled_mode or step >= spec.warmup:
                     completion = torch.cuda.Event(enable_timing=True)
                     completion.record()
@@ -406,6 +448,14 @@ def execute(args):
             print(f'MEASURE rank={recording_rank} {step+1}/{spec.total}', flush=True)
     torch.cuda.synchronize()
     measured_end = time.monotonic()
+    if step_diag_enabled:
+        resolved = []
+        for item in step_diag:
+            row = {k: v for k, v in item.items() if not k.endswith("_event")}
+            row["gpu_ms"] = item["start_event"].elapsed_time(item["end_event"])
+            resolved.append(row)
+        atomic_json(args.output_dir / f"step_diag_r{recording_rank}.json",
+                    {"rank": recording_rank, "phases": resolved})
     runtime_memory = {"allocated_bytes": torch.cuda.max_memory_allocated(),
                       "reserved_bytes": torch.cuda.max_memory_reserved()}
     # Drain every local rank before stopping Nsight; first rank stopping must
@@ -431,6 +481,8 @@ def execute(args):
         if not all(__import__("math").isfinite(x) for x in loss_values):
             raise FloatingPointError("Non-finite completed training losses")
         atomic_json(args.output_dir / f"losses_r{recording_rank}.json", loss_values)
+        if grad_norm_enabled:
+            atomic_json(args.output_dir / f"grad_norms_r{recording_rank}.json", grad_norms)
         atomic_json(args.output_dir / f"cuda_steps_r{recording_rank}.json", {"rank": recording_rank,
             "gpu_update_intervals_ms": [a.elapsed_time(b) for a, b in zip(completions, completions[1:])]})
         atomic_json(args.output_dir / f"samples_r{recording_rank}.json", {"rank": recording_rank,

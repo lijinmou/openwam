@@ -36,18 +36,31 @@ def write_json(path, content):
     path.write_text(json.dumps(content, indent=2) + "\n")
 
 
+def window():
+    """Warmup/measured steps; the archived replay only covers the default 2/4."""
+    warmup = int(os.environ.get("ZERO_REPRO_WARMUP", "2"))
+    measured = int(os.environ.get("ZERO_REPRO_MEASURED", "4"))
+    if min(warmup, measured) < 0 or measured < 1:
+        raise ValueError("ZERO_REPRO_WARMUP must be >= 0 and ZERO_REPRO_MEASURED >= 1")
+    return warmup, measured
+
+
 def plan_for(model, stage):
     case = ROOT / "cases" / model
     engine = REFERENCE[model][str(stage)]["engine"]
     _nodes = int(os.environ.get("ZERO_REPRO_NODES", "2"))
-    spec = RunSpec(model, "train", _nodes, 8, 4, 1234, 2, 4, engine=engine)
+    warmup, measured = window()
+    spec = RunSpec(model, "train", _nodes, 8, 4, 1234, warmup, measured, engine=engine)
     pool = json.loads((case / "replay_pool.json").read_text().replace("@ROOT@", str(ROOT)))
     plan = make_plan(spec, pool)
     validate_plan(plan, spec)
     ids = {rank: [[item["sample_id"] for item in step["samples"]] for step in steps]
            for rank, steps in plan["ranks"].items()}
-    if _nodes == 2 and canonical_sha(ids) != (case / "sample_ids_sha256.txt").read_text().strip():
-        raise ValueError(f"Replay for {model} differs from archived sample order")
+    if _nodes == 2 and (warmup, measured) == (2, 4):
+        if canonical_sha(ids) != (case / "sample_ids_sha256.txt").read_text().strip():
+            raise ValueError(f"Replay for {model} differs from archived sample order")
+    elif _nodes == 2 and os.environ.get("ZERO_REPRO_ALLOW_NEW_WINDOW") != "1":
+        raise ValueError("Non-default warmup/measured changes the replay; set ZERO_REPRO_ALLOW_NEW_WINDOW=1")
     return spec, plan, ids
 
 
@@ -145,7 +158,8 @@ def run(args):
         PYTHONDONTWRITEBYTECODE="1", HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
         OMP_NUM_THREADS="2", TOKENIZERS_PARALLELISM="false", WANDB_DISABLED="true", WANDB_MODE="disabled",
         CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7", MUSA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7", NNODES=str(args.nodes),
-        MATCHED_BACKEND="musa", MATCHED_ROOT=str(ROOT), MATCHED_OUTPUT=str(out), MATCHED_STEPS="6",
+        MATCHED_BACKEND="musa", MATCHED_ROOT=str(ROOT), MATCHED_OUTPUT=str(out),
+        MATCHED_STEPS=str(sum(window())),
         NEW_MODEL_SHORT_VALIDATION="1", PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
         ZERO_REPRO_GPU_IDENTITIES=str(identities), ZERO_REPRO_PROFILE="1" if args.profile else "0",
         MCCL_SOCKET_IFNAME=args.interface, GLOO_SOCKET_IFNAME=args.interface, MCCL_IB_DISABLE="0",
@@ -159,7 +173,8 @@ def run(args):
                "--model", args.model, "--mode", "train", "--config", str(config), "--checkpoint",
                str(ROOT / "runtime/models" / args.model / "initialization"), "--random-init", "--replay-plan",
                str(replay), "--output-dir", str(out), "--batch-size", "8", "--workers", "4", "--nodes", str(args.nodes),
-               "--node-rank", str(args.rank), "--warmup", "2", "--measured", "4", "--seed", "1234",
+               "--node-rank", str(args.rank), "--warmup", str(window()[0]),
+               "--measured", str(window()[1]), "--seed", "1234",
                "--engine", spec.engine, "--mfu-samples", "0", "--timing-only"]
     print(f"{args.model} ZeRO-{args.stage} rank {args.rank} logs to {out / 'launcher.log'}", flush=True)
     with (out / "launcher.log").open("w") as log:

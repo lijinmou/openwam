@@ -54,6 +54,8 @@ _TRACE_OUT = os.environ.get("TRACE_OUT")
 _TRACE_SCOPE = os.environ.get("TRACE_SCOPE", "step")
 _TRACE_PROFILE_MEMORY = os.environ.get("TRACE_PROFILE_MEMORY", "0") == "1"
 _TRACE_WITH_MODULES = os.environ.get("TRACE_WITH_MODULES", "0") == "1"
+_TRACE_WITH_STACK = os.environ.get("TRACE_WITH_STACK", "1") == "1"
+_TRACE_RECORD_SHAPES = os.environ.get("TRACE_RECORD_SHAPES", "1") == "1"
 _TRACE_WITH_FLOPS = os.environ.get("TRACE_WITH_FLOPS", "0") == "1"
 _TRACE_WINDOW = os.environ.get("TRACE_WINDOW", "step")
 
@@ -135,9 +137,9 @@ if _TRACE_RANK == "0" and _TRACE_OUT:
             # active=1 只采第 3 步，repeat=1。
             schedule=torch.profiler.schedule(wait=2, warmup=0, active=1, repeat=1),
             on_trace_ready=_on_trace_ready,
-            record_shapes=True,
+            record_shapes=_TRACE_RECORD_SHAPES,
             profile_memory=_TRACE_PROFILE_MEMORY,
-            with_stack=True,
+            with_stack=_TRACE_WITH_STACK,
             with_modules=_TRACE_WITH_MODULES,
             with_flops=_TRACE_WITH_FLOPS,
             experimental_config=_experimental_config(),
@@ -167,9 +169,9 @@ if _TRACE_RANK == "0" and _TRACE_OUT:
                 profiler = torch.profiler.profile(
                     activities=_activities(),
                     on_trace_ready=None,
-                    record_shapes=True,
+                    record_shapes=_TRACE_RECORD_SHAPES,
                     profile_memory=_TRACE_PROFILE_MEMORY,
-                    with_stack=True,
+                    with_stack=_TRACE_WITH_STACK,
                     with_modules=_TRACE_WITH_MODULES,
                     with_flops=_TRACE_WITH_FLOPS,
                     experimental_config=_experimental_config(),
@@ -254,6 +256,10 @@ def main(argv=None):
     parser.add_argument("--measured", type=int, default=4)
     parser.add_argument("--window", choices=("step", "compute"), default="step",
                         help="step=整个迭代；compute=前向+反向+更新（不含取数，开销最小）")
+    parser.add_argument("--with-stack", action=argparse.BooleanOptionalAction, default=True,
+                        help="记录 Python 调用栈；默认开（与已合并脚本一致），关掉可把 trace 从 GB 级降到百 MB 级")
+    parser.add_argument("--record-shapes", action=argparse.BooleanOptionalAction, default=True,
+                        help="记录算子输入形状；默认开，关掉可显著减小 trace 与导出耗时")
     parser.add_argument("--with-modules", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--with-flops", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--profile-memory", action=argparse.BooleanOptionalAction, default=False,
@@ -302,6 +308,7 @@ def main(argv=None):
         ZERO_REPRO_GPU_IDENTITIES=str(identities), ZERO_REPRO_PROFILE="0",
         TRACE_SCOPE=args.scope, TRACE_PROFILE_MEMORY=str(int(args.profile_memory)),
         TRACE_WITH_MODULES=str(int(args.with_modules)), TRACE_WITH_FLOPS=str(int(args.with_flops)),
+        TRACE_WITH_STACK=str(int(args.with_stack)), TRACE_RECORD_SHAPES=str(int(args.record_shapes)),
         TRACE_WINDOW=args.window,
         MCCL_SOCKET_IFNAME=args.interface, GLOO_SOCKET_IFNAME=args.interface, MCCL_IB_DISABLE="0",
         MCCL_IB_HCA=args.hca, MCCL_IB_GID_INDEX=str(args.gid_index), MCCL_NET_SHARED_BUFFERS="0",
