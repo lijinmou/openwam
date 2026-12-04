@@ -132,18 +132,33 @@ backward 40%、optimizer 12%** 是全部优化空间。
 同时 GPU 忙时约 2.0 s、真实步时约 2.9 s（该 trace 带有 stack 采样，绝对时间偏大），说明**约 0.9 s 花在 kernel 之间的等待/发射空隙**，
 因此优化要同时看「kernel 量」和「通信/CPU 等待造成的空隙」，不能只盯单个 kernel。
 
+### 2.5 双机轻量 trace 复核（4 预热 + 4 计时，只 rank0，`--no-with-stack --no-record-shapes`）
+
+被采样的是预热步，4 个计时步不受影响；该 trace 用于确认跨机通信占比与 2.4 的构成一致：
+
+| 阶段 | kernel 合计 | 主要项 |
+| --- | ---: | --- |
+| forward | 1053 ms | elementwise 303（5007 次）、GEMM 237、AllGather 185、copy/cat 138、VAE 卷积 133 |
+| backward | 1039 ms | elementwise 291（8702 次）、GEMM 228、ReduceScatter 182、AllGather 137、copy/cat 81、grad-norm reduce 55 |
+| optimizer | 267 ms | 持久参数 AllGather **185（1038 次小 gather）**、AdamW 38、reduce 30 |
+
+双机相对单机，AllGather 从 115+109 ms 升到 185+137 ms，持久参数回收从 78 ms 升到 185 ms；
+ReduceScatter 从 121 ms 升到 182 ms。也就是说跨机新增的时间基本都花在通信上，
+`forward`/`backward` 的 kernel 构成与单机一致。
+
 ## 3. 优化记录
 
 | # | 日期 | 环境变量 | 优化点 | 机制 | P50（ms） | 相对基线 | loss/grad 校验 | 结论 |
 | ---: | --- | --- | --- | --- | ---: | ---: | --- | --- |
 | 0 | 2026-12-04 | — | 开箱基线 | — | 3008.5 | — | 基线 | 记录 |
+| 1 | 2026-12-04 | `OPENWAM_TEXT_EMBED_CACHE=1` | 按 prompt 记忆化冻结 UMT5 文本编码 | 每步原本重跑 5.5B 冻结文本编码（512 token、64 head）；同一 prompt 的 `(context, seq_len)` 在本进程内只算一次，缺失的 prompt 仍走原 forward，不改 dtype/算子 | **2695.6** | **−10.4%** | grad_norm 8 步完全一致；loss 最大绝对差 2.0e−5（相对 7.3e−6） | 接受 |
 
 > 每条记录都对应一个可用环境变量开关的改动；默认（不设环境变量）行为必须与开箱完全一致。
 > 若某次改动的 loss/grad_norm 与基线偏差超过 1%，则回退到 main 并记录「拒绝」。
 
 ## 4. 结论与待办
 
-- 当前（开箱）：双机 ZeRO-3 P50 ≈ 3.0 s/step，距离 < 2.0 s 目标约需再降 33%。
-- 主要空间（按 2.4 的证据排序）：forward/backward 的 elementwise+copy/cat 小 kernel、
-  ZeRO-3 的 AllGather/ReduceScatter 与等待空隙、optimizer 的持久参数回收与 AdamW。
+- 当前最好：P50 = **2695.6 ms/step**（开箱 3008.5 ms，−10.4%），距离 < 2.0 s 还需再降 26%。
+- 主要空间（按 2.4/2.5 的证据排序）：optimizer 的持久参数回收（185 ms 纯 latency）、
+  forward/backward 的 elementwise+copy/cat 小 kernel、ZeRO-3 的 AllGather/ReduceScatter。
 - 后续每条优化追加到第 3 节，并在第 4 节更新当前最好 P50 与剩余差距。

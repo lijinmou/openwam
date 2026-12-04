@@ -332,6 +332,13 @@ def execute(args):
     if startup:
         startup.mark('model_initialization_complete')
         faulthandler.cancel_dump_traceback_later()
+    from .perf_opt import install_perf_options
+    install_perf_options()
+    active = {name: os.environ.get(name, "0") for name in
+              ("OPENWAM_TEXT_EMBED_CACHE", "OPENWAM_FAST_VIDEO_PREPROCESS",
+               "OPENWAM_ZERO3_PACK_PERSIST_ALLGATHER")}
+    if any(value == "1" for value in active.values()):
+        print(f"PERF_OPTIONS rank={recording_rank} {active}", flush=True)
     dist.barrier()  # Startup only; never insert per-step synchronization.
     if args.profile and not detailed:
         torch.cuda.profiler.start()
