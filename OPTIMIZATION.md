@@ -157,6 +157,7 @@ ReduceScatter 从 121 ms 升到 182 ms。也就是说跨机新增的时间基本
 | 4 | 2026-12-04 | `OPENWAM_FAST_VIDEO_PREPROCESS=1` | 视频帧预处理：整段 uint8 搬运 + GPU 上转换/缩放 | 原来每步对 264 帧逐帧 `PIL→float32→H2D` 再 `cat`；改为一次 `np.stack`（uint8，字节量 1/4）、一次 H2D、一次 `uint8→bf16` 转换与缩放。uint8 在 0–255 内被 bf16 精确表示，结果与逐帧 float32 路径逐位一致 | **2317.4**（累计 A+B+C+D） | −2.5%（对比 2377.8） | grad_norm 完全一致；loss 最大绝对差 1.6e−5 | 接受 |
 | 5 | 2026-12-04 | `MCCL_IB_QPS_PER_CONNECTION=4`、`MCCL_MIN_NCHANNELS=8`、`MCCL_MAX_NCHANNELS=16` | MCCL 通道/QP 调参 | 试图用更多 channel 和 QP 提高跨机 collective 带宽 | 2391.8（累计 A+B+C+D） | **+3.2%**（对比 2317.4） | grad_norm 一致 | **拒绝**：更慢，已回退 |
 | 6 | 2026-12-04 | `OPENWAM_ZERO3_MAX_LIVE_PARAMS=6000000000`、`OPENWAM_ZERO3_MAX_REUSE_DISTANCE=1000000000` | 一步内保留已 gather 的参数，消除 backward 的重复 AllGather | 默认 `max_reuse_distance=0`、`max_live_parameters=2 亿元素`，参数用完即释放，backward 需要把 12 GB 参数重新 AllGather 一遍；把常驻上限提到 60 亿元素（12 GB）、reuse distance 拉到 1e9 后，forward 已 gather 的参数在 backward 直接复用 | **1985.7**（累计） | **−14.3%**（对比 2317.4） | grad_norm 完全一致；loss 最大绝对差 1.27e−4（相对 4.0e−5） | 接受 |
+| 7 | 2026-12-04 | `OPENWAM_WORKER_FRAMES=1` | 在 dataloader worker 里把视频帧转成 uint8 数组 | 原来 264 帧的 `np.asarray(PIL)` 在每步 prepare 阶段的主进程内联完成；改为 worker（提前 2 个 batch、4 个 worker 并行）完成，主进程只做一次 `np.stack`。`WorkerFrame` 保留 `mode`/`size`/`tobytes`，warmup digest 逐字节不变 | **1973.5**（累计） | −0.6%（对比 1985.7，接近噪声） | grad_norm 完全一致；loss 最大绝对差 1.5e−4（相对 4.8e−5） | 接受（小幅） |
 
 > 从记录 3 起，P50 是「叠加在该条之前所有已接受优化之上」的累计值，括号里给出对比基准；
 > 记录 1、2 是相对开箱的单项值。每条记录都对应一个可用环境变量开关的改动，
@@ -180,6 +181,7 @@ ReduceScatter 从 121 ms 升到 182 ms。也就是说跨机新增的时间基本
 | #1+#2+#3 | 再开分桶调参 | **2377.8** | **−21.0%** | forward 1119 / backward 1103 / optimizer 151 |
 | #1+#2+#3+#4 | 再开帧预处理 | **2317.4** | **−23.0%** | forward 1073 / backward 1089 / optimizer 152 |
 | #1+#2+#3+#4+#6 | 再开参数一步内复用 | **1985.7** | **−34.0%** | forward 1036 / backward 795 / optimizer 158 |
+| 全部（含 #7） | 再开 worker 帧转换 | **1973.5** | **−34.4%** | forward 958 / backward 861 / optimizer 154；prepare 302→288 ms |
 
 所有接受记录的 8 步 grad_norm 与开箱完全一致；最大 loss 绝对差 1.27e−4（相对 4.0e−5），
 远小于 1% 判据。参数一步内复用没有抬高峰值显存（peak reserved 65.8 → 65.9 GB），
@@ -190,8 +192,10 @@ ReduceScatter 从 121 ms 升到 182 ms。也就是说跨机新增的时间基本
 
 ## 4. 结论与待办
 
-- **目标已达成**：当前最好 P50 = **1985.7 ms/step**（#1+#2+#3+#4+#6，−34.0%），已低于 2.0 s。
-  但余量只有 0.7%，小于运行间抖动（约 ±2%），还需要继续压以留出安全余量。
+- **目标已达成**：当前最好 P50 = **1973.5 ms/step**（全部优化，−34.4%），已低于 2.0 s，
+  且连续两次运行都低于 2 s（1985.7 / 1973.5）。
+- 继续优化的空间：prepare（冻结 VAE + 帧预处理）仍占 288 ms，其中 VAE 卷积约 133 ms；
+  DiT forward 约 670 ms，backward 861 ms，optimizer 154 ms。
 - 新发现：`prepare_inputs`（冻结 VAE + 帧预处理）每步约 **302 ms**（见 `prepare_times.json`），
   占 forward 的 29%；其中 VAE 卷积约 133 ms，其余是帧转换/条件构造的 CPU 时间。这是下一个主攻方向。
 - 主要空间（按 2.4/2.5 的证据排序）：optimizer 的持久参数回收（185 ms 纯 latency）、

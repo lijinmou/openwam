@@ -87,7 +87,8 @@ def install_fast_video_preprocess():
         # uint8 -> bf16 is exact for 0..255, so casting on the device after one
         # transfer gives bit-identical values to the per-frame float32 path while
         # moving 4x fewer bytes and launching one kernel instead of 264.
-        arrays = np.stack([np.asarray(image) for image in video], axis=0)
+        arrays = np.stack([image.array if hasattr(image, "array") else np.asarray(image)
+                           for image in video], axis=0)
         if arrays.dtype.kind == "f" and arrays.dtype.itemsize > 4:
             arrays = arrays.astype(np.float32)
         tensor = torch.from_numpy(arrays).to(device=device).to(dtype=dtype)
