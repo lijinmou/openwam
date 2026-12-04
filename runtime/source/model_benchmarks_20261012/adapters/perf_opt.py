@@ -145,7 +145,42 @@ def install_packed_persistent_allgather():
     ZeroParamCoordinator._openwam_packed_allgather = True
 
 
-def install_perf_options():
+def install_prepare_timer(model):
+    """Diagnostic: wall time of the frozen VAE/text preprocessing per step."""
+    import atexit
+    import json
+    import time
+    cls = type(model)
+    if getattr(cls, "_openwam_prepare_timer", False):
+        return
+    original = cls.prepare_inputs
+    samples = []
+
+    def prepare_inputs(self, batch):
+        start = time.monotonic()
+        result = original(self, batch)
+        samples.append(round((time.monotonic() - start) * 1000.0, 2))
+        return result
+
+    def dump():
+        import os
+        output = os.environ.get("MATCHED_OUTPUT")
+        if not output:
+            return
+        try:
+            with open(os.path.join(output, "prepare_times.json"), "w") as handle:
+                json.dump(samples, handle)
+        except Exception:
+            pass
+
+    cls.prepare_inputs = prepare_inputs
+    cls._openwam_prepare_timer = True
+    atexit.register(dump)
+
+
+def install_perf_options(model=None):
+    if model is not None and _on("OPENWAM_PREPARE_TIMER"):
+        install_prepare_timer(model)
     if _on(TEXT_EMBED_CACHE):
         install_text_embed_cache()
     if _on(FAST_VIDEO_PREPROCESS):
