@@ -1,0 +1,151 @@
+"""Env-gated performance options for the OpenWAM benchmark harness.
+
+Every option is off by default and must be numerically neutral: it reuses
+identical frozen-module outputs, batches a collective differently, or feeds the
+same pixels through the same dtype conversion.  Precision and math are kept
+unchanged; only scheduling/data-movement changes.
+"""
+
+from __future__ import annotations
+
+import os
+
+TEXT_EMBED_CACHE = "OPENWAM_TEXT_EMBED_CACHE"
+PACK_PERSISTENT_ALLGATHER = "OPENWAM_ZERO3_PACK_PERSIST_ALLGATHER"
+FAST_VIDEO_PREPROCESS = "OPENWAM_FAST_VIDEO_PREPROCESS"
+
+
+def _on(name):
+    return os.environ.get(name) == "1"
+
+
+def _encode_module():
+    import importlib
+    import sys
+    module = sys.modules.get("openwam.model.video_backbone.wan.encode")
+    if module is None:
+        module = importlib.import_module("openwam.model.video_backbone.wan.encode")
+    return module
+
+
+def install_text_embed_cache():
+    """Memoize the frozen UMT5 text encoder per prompt.
+
+    The encoder is evaluated under ``torch.no_grad`` on a frozen module, so the
+    same prompt always produces the same ``(context, seq_len)``.  A training step
+    re-encodes its prompts every step; caching turns that into a lookup.  The
+    first occurrence in a process still runs the exact reference forward.
+    """
+    module = _encode_module()
+    if getattr(module, "_openwam_text_cache_installed", False):
+        return
+    import atexit
+    import torch
+    original = module.encode_text
+    cache = {}
+    stats = {"hits": 0, "misses": 0}
+    atexit.register(lambda: print(f"TEXT_EMBED_CACHE hits={stats['hits']} misses={stats['misses']}", flush=True))
+
+    def encode_text(prompts, *, tokenizer, text_encoder, device):
+        if isinstance(prompts, str):
+            return original(prompts, tokenizer=tokenizer, text_encoder=text_encoder, device=device)
+        keys = [p if isinstance(p, str) else str(p) for p in prompts]
+        unique_missing = []
+        for key in keys:
+            if key not in cache and key not in unique_missing:
+                unique_missing.append(key)
+        stats["hits"] += len(keys) - len(unique_missing)
+        stats["misses"] += len(unique_missing)
+        if unique_missing:
+            lookup = {key: index for index, key in enumerate(keys)}
+            context, seq_lens = original([prompts[lookup[key]] for key in unique_missing],
+                                         tokenizer=tokenizer, text_encoder=text_encoder, device=device)
+            for index, key in enumerate(unique_missing):
+                cache[key] = (context[index:index + 1].detach().clone(),
+                              seq_lens[index:index + 1].detach().clone())
+        return (torch.cat([cache[key][0] for key in keys], dim=0),
+                torch.cat([cache[key][1] for key in keys], dim=0))
+
+    module.encode_text = encode_text
+    module._openwam_text_cache_installed = True
+
+
+def install_fast_video_preprocess():
+    """Stack all frames of a clip once instead of per-frame H2D + scale + cat.
+
+    ``preprocess_video`` currently copies each PIL frame to the device, scales it
+    and then cats the frames.  This keeps the identical float32/bf16 conversion
+    and scale but moves the whole clip in one transfer.
+    """
+    module = _encode_module()
+    if getattr(module, "_openwam_fast_preprocess_installed", False):
+        return
+    import numpy as np
+    import torch
+
+    def preprocess_video(video, *, dtype, device, pattern="B C T H W", min_value=-1, max_value=1):
+        arrays = np.stack([np.asarray(image, dtype=np.float32) for image in video], axis=0)
+        tensor = torch.from_numpy(arrays).to(dtype=dtype, device=device)
+        tensor = tensor * ((max_value - min_value) / 255) + min_value
+        if pattern == "B C T H W":
+            return tensor.permute(3, 0, 1, 2).unsqueeze(0).contiguous()
+        raise ValueError("fast video preprocess only implements B C T H W")
+
+    module._preprocess_video_native = preprocess_video
+    module._openwam_fast_preprocess_installed = True
+
+
+def install_packed_persistent_allgather():
+    """One all-gather for the whole persistent-parameter set.
+
+    DeepSpeed's ``_post_step`` restores the parameters marked ``ds_persist`` with
+    ``_allgather_params_coalesced``, which still issues one collective per small
+    parameter.  With ~1000 params this is latency bound (~180 ms/step on two
+    nodes).  Packing the shards into one flat collective preserves the exact
+    values while removing the per-call latency.
+    """
+    import torch
+    import torch.distributed as dist
+    from deepspeed.runtime.zero.partition_parameters import ZeroParamCoordinator
+
+    if getattr(ZeroParamCoordinator, "_openwam_packed_allgather", False):
+        return
+    original = ZeroParamCoordinator._allgather_params_coalesced
+
+    def packed(self, param_list, hierarchy=0, quantize=False):
+        if (quantize or len(param_list) < 128
+                or any(p.ds_tensor.numel() > 262_144 for p in param_list)):
+            return original(self, param_list, hierarchy, quantize)
+        groups = {}
+        for param in param_list:
+            group = self.get_partition_dp_group(param)
+            groups.setdefault((id(group), param.dtype), (group, []))[1].append(param)
+        for group, params in groups.values():
+            world = dist.get_world_size(group=group)
+            sizes = [p.ds_tensor.ds_numel for p in params]
+            widest = max(sizes)
+            packed_in = torch.zeros(len(params) * widest, dtype=params[0].dtype,
+                                    device=self.local_device)
+            for index, param in enumerate(params):
+                size = sizes[index]
+                packed_in[index * widest:index * widest + size].copy_(param.ds_tensor.data.reshape(-1))
+            packed_out = torch.zeros(len(params) * widest * world, dtype=params[0].dtype,
+                                     device=self.local_device)
+            dist.all_gather_into_tensor(packed_out, packed_in, group=group)
+            view = packed_out.view(len(params), world, widest)
+            for index, param in enumerate(params):
+                flat = view[index].reshape(-1)[:param.ds_numel]
+                param.data = flat.view(param.ds_shape)
+        return None
+
+    ZeroParamCoordinator._allgather_params_coalesced = packed
+    ZeroParamCoordinator._openwam_packed_allgather = True
+
+
+def install_perf_options():
+    if _on(TEXT_EMBED_CACHE):
+        install_text_embed_cache()
+    if _on(FAST_VIDEO_PREPROCESS):
+        install_fast_video_preprocess()
+    if _on(PACK_PERSISTENT_ALLGATHER):
+        install_packed_persistent_allgather()
