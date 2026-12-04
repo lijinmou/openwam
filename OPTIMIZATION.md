@@ -154,16 +154,33 @@ ReduceScatter 从 121 ms 升到 182 ms。也就是说跨机新增的时间基本
 | 1 | 2026-12-04 | `OPENWAM_TEXT_EMBED_CACHE=1` | 按 prompt 记忆化冻结 UMT5 文本编码 | 每步原本重跑 5.5B 冻结文本编码（512 token、64 head）；同一 prompt 的 `(context, seq_len)` 在本进程内只算一次，缺失的 prompt 仍走原 forward，不改 dtype/算子 | **2695.6** | **−10.4%** | grad_norm 8 步完全一致；loss 最大绝对差 2.0e−5（相对 7.3e−6） | 接受 |
 | 2 | 2026-12-04 | `OPENWAM_ZERO3_PACK_PERSIST_ALLGATHER=1` | 持久参数回收：按 (进程组, dtype, shard 大小) 分组后每组一次 AllGather | DS `_post_step` 对 1038 个持久小参数逐个 AllGather（双机 185 ms，纯 latency）；改为分组合并成少量 AllGather，再用一次 transpose-copy 还原每个参数的连续布局，不再产生逐参数 copy kernel | **2702.1** | **−10.2%** | grad_norm 8 步完全一致；loss 最大绝对差 1.05e−4（相对 3.3e−5） | 接受 |
 
+> 从记录 3 起，P50 是「叠加在该条之前所有已接受优化之上」的累计值，括号里给出对比基准；
+> 记录 1、2 是相对开箱的单项值。
+
+| 3 | 2026-12-04 | `OPENWAM_ZERO3_PREFETCH_BUCKET=100000000`、`OPENWAM_ZERO3_MAX_LIVE_PARAMS=500000000`、`OPENWAM_ZERO3_REDUCE_BUCKET=100000000` | 放大 ZeRO-3 预取/常驻/规约分桶 | 把每次参数 AllGather 从约 48 MB 提到约 192 MB、梯度 ReduceScatter 从约 50 MB 提到约 192 MB，collective 次数和分片 churn 同步下降；常驻参数上限提到 1 GB，减少 forward 中 partition↔gather 往返 | **2377.8**（累计 A+B+D） | −4.8%（对比 A+B 的 2497.4） | grad_norm 完全一致；loss 最大绝对差 1.4e−4（相对 4.4e−5） | 接受 |
+
 > 记录 2 的第一版实现（打包后逐 rank、逐参数 copy 回 `param.data`）产生了 1.6 万个小 copy kernel，
 > 把 optimizer 阶段从 360 ms 拖到 433 ms、P50 变成 3086.4 ms，已放弃；表中是分组 + 一次
 > transpose-copy 的最终版本（optimizer 阶段 360 → 155 ms）。
+
+### 3.1 累计效果
+
+| 组合 | 环境变量 | P50（ms） | 相对开箱 | 主要阶段变化 |
+| --- | --- | ---: | ---: | --- |
+| 开箱 | — | 3008.5 | — | forward 1446 / backward 1212 / optimizer 360 |
+| #1 文本编码缓存 | `OPENWAM_TEXT_EMBED_CACHE=1` | 2695.6 | −10.4% | forward 1172 / backward 1165 / optimizer 356 |
+| #2 持久参数打包 | `OPENWAM_ZERO3_PACK_PERSIST_ALLGATHER=1` | 2702.1 | −10.2% | optimizer 155 |
+| #1+#2 | 两个同时开 | **2497.4** | **−17.0%** | forward 1143 / backward 1204 / optimizer 159 |
+| #1+#2+#3 | 再开分桶调参 | **2377.8** | **−21.0%** | forward 1119 / backward 1103 / optimizer 151 |
+
+#1+#2 的 8 步 grad_norm 与开箱完全一致；loss 最大绝对差 1.2e−4（相对 3.8e−5），通过 1% 判据。
 
 > 每条记录都对应一个可用环境变量开关的改动；默认（不设环境变量）行为必须与开箱完全一致。
 > 若某次改动的 loss/grad_norm 与基线偏差超过 1%，则回退到 main 并记录「拒绝」。
 
 ## 4. 结论与待办
 
-- 当前最好（单项）：P50 = **2695.6 ms/step**（文本编码缓存，−10.4%）；持久参数打包回收单项为 2702.1 ms（−10.2%），两项独立生效，合并结果见下一条记录。
+- 当前最好：P50 = **2377.8 ms/step**（#1+#2+#3，−21.0%），距离 < 2.0 s 还需再降 16%。
 - 主要空间（按 2.4/2.5 的证据排序）：optimizer 的持久参数回收（185 ms 纯 latency）、
   forward/backward 的 elementwise+copy/cat 小 kernel、ZeRO-3 的 AllGather/ReduceScatter。
 - 后续每条优化追加到第 3 节，并在第 4 节更新当前最好 P50 与剩余差距。
