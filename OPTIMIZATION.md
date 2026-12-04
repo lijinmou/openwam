@@ -220,12 +220,13 @@ DeepSpeed 的逐模块 pre/post-backward hook（约 21 ms/步）和 GEMM/concat 
 | 13 | 2026-12-05 | `OPENWAM_ZERO3_KEEP_GATHERED=1` | 不在 optimizer.step 里释放全量 bf16 参数，省掉下一步 forward 的 106 ms 参数 AllGather | 把 stage3 的 `_partition_all_parameters` 置空，参数保持 AVAILABLE，优化器仍把更新写回已 gather 的切片 | 1933.6（累计） | −0.7%（对比 1919.1，噪声内） | grad_norm 完全一致；loss 最大绝对差 1.4e−5 | **拒绝**：optimizer 阶段确实 153→101 ms，但 forward/backward 变慢抵消（常驻 12 GB 参数压低可用显存），整步无收益 |
 | 14 | 2026-12-05 | `OPENWAM_DEFER_SYNC=1` | 把每步的 loss 有限性检查与 grad_norm `.item()` 延后到运行结束，避免 host 同步把异步队列排空 | runner 内改为只累积设备端张量，结尾统一读取（非有限 loss 仍由结尾检查拒绝） | 1984.1（累计） | +2.4%（对比 1919.1 最好值，噪声内偏慢） | grad_norm 完全一致；loss 最大绝对差 1.3e−5 | **拒绝**：trace 里的 47 ms `aten::norm` 空隙在非 profile 运行时并没有那么大，延后同步无收益 |
 | 15 | 2026-12-05 | `OPENWAM_VAE_GRAPH=1` | 把冻结 VAE 的 8 步编码捕获成一张 MUSA graph，用一次 replay 消掉 9 个时间块之间的 host 阻塞 | warmup 3 次后 `torch.cuda.graph` 捕获，输入/输出用静态缓冲 + clone | — | — | — | **拒绝**：MUSA 在捕获时报 `operation not permitted when stream is capturing`（VAE 路径内的 muDNN workspace 分配不是 graph-safe），已捕获失败后回退原路径；同时修掉了失败后每步重试的 bug |
+| 16 | 2026-12-05 | `OPENWAM_COMPILE_DIT_BLOCK=1` | 用 inductor 融合 DiT block 的 elementwise（前向约 5000 个小 kernel） | `torch.compile(DiTBlock.forward/MLP.forward, dynamic=False, fullgraph=False)`，编译发生在第一个预热步 | 2012.4（累计） | **+4.9%**（对比 1919.1，比 1960 中位数也 +2.6%） | grad_norm 完全一致；loss 最大绝对差 6e−5 | **拒绝**：backward 826→889 ms，融合收益被编译后图切分/dispatch 抵消 |
 
 > 从记录 3 起，P50 是「叠加在该条之前所有已接受优化之上」的累计值，括号里给出对比基准；
 > 记录 1、2 是相对开箱的单项值。每条记录都对应一个可用环境变量开关的改动，
 > 默认（不设环境变量）行为与开箱完全一致；loss/grad_norm 偏差超过 1% 的改动必须回退到 main 并记录「拒绝」。
 
-> 记录 5、8、9、11、12、13、14、15 是被拒绝的尝试：MCCL 通道/QP 调大后 P50 反而 +3.2%，MCCL 协议换 LL128 后 +3.7%，
+> 记录 5、8、9、11、12、13、14、15、16 是被拒绝的尝试：MCCL 通道/QP 调大后 P50 反而 +3.2%，MCCL 协议换 LL128 后 +3.7%，
 > 说明当前 16 卡 all-gather/reduce-scatter 更适合默认配置；`OPENWAM_MCCL_EXTRA` 透传开关保留在
 > `repro.py` 里供后续实验。分桶往细里调（50M）也明显变慢，100M 是当前最优。
 
@@ -270,6 +271,7 @@ DeepSpeed 的逐模块 pre/post-backward hook（约 21 ms/步）和 GEMM/concat 
 - 主要空间（按 2.4/2.5 的证据排序）：optimizer 的持久参数回收（185 ms 纯 latency）、
   forward/backward 的 elementwise+copy/cat 小 kernel、ZeRO-3 的 AllGather/ReduceScatter。
 - 后续每条优化追加到第 3 节，并在第 4 节更新当前最好 P50 与剩余差距。
-- 下一轮方向：图捕获在 VAE 上被 MUSA 拒绝（记录 15），只剩 **DiT block 级 `torch.compile`** 一条大路：
-  前向约 5000 个 elementwise kernel 可被融合，但要先用 8 步 loss/grad 判据验证数值
-  （VAE compile 的先例出现过 0.04 的 bf16 偏差），并用多次运行中位数判定是否真的低于 1.9 s。
+- 下一轮方向：图捕获（记录 15）与 DiT block compile（记录 16）都已证伪，环境变量与图/编译两条路都用尽。
+  剩下的 40~70 ms 只能从**手工算子级**改动里找（RoPE FP64 complex 乘 73 ms、concat/transpose 130 ms、
+  backward 的 69 ms bf16 IdentityOp、VAE 的 130 ms conv），且每次都要用多次运行中位数判定。
+- 当前判定口径：单次 P50 噪声 ±2%，**不能**用一次 1919 ms 的运行宣称达标；需要多次运行中位数 < 1.9 s。
