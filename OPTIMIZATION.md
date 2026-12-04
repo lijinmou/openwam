@@ -214,6 +214,18 @@ DeepSpeed 的逐模块 pre/post-backward hook（约 21 ms/步）和 GEMM/concat 
   因此所有结论都以「同一小时内背靠背」为准，绝对值只作参考。
 - 当前时段距 1.9 s 目标还差约 **5 %**。
 
+### 2.10 诊断手段的边界：带 stack 的 trace 在本栈上不可用
+
+为了把 69 ms 的 bf16 `IdentityOp` 与 130 ms 的 concat/transpose 定位到具体 Python 行，
+尝试了 `--with-stack` 的 trace（`--warmup 4 --measured 2 --no-record-shapes`）：
+
+- 进程在跑到计时步之前就失败：某个 rank 退出后其它 rank 在 `dist.barrier()` 报
+  `MUSA error: operation aborted`（host 侧栈采集放大了内存/句柄压力）；
+- 只留下约 940 MB 的不完整 trace，已删除。
+
+因此**算子级热点无法再往下定位**；剩余优化只能依赖已有的 kernel 名称/阶段数据，
+或者在有 stack 能力的机器上重做。
+
 ## 3. 优化记录
 
 | # | 日期 | 环境变量 | 优化点 | 机制 | P50（ms） | 相对基线 | loss/grad 校验 | 结论 |
@@ -298,10 +310,11 @@ DeepSpeed 的逐模块 pre/post-backward hook（约 21 ms/步）和 GEMM/concat 
 - VAE conv 122 ms 与其余 elementwise。
 - DeepSpeed 逐模块 pre/post-backward hook（trace 归因约 21 ms/步）。
 
-### 4.4 下一轮的具体计划
-- 用 `--with-stack` 抓一次**带 Python 调用栈**的 trace（只跑 2–4 个计时步，控制在 GB 级），
-  把 69 ms 的 bf16 `IdentityOp`、130 ms 的 concat/transpose 精确定位到具体 Python 行；
-  只有定位到具体代码才有希望做“减算子”的改写（RoPE 受精度约束不能降 f32）。
+### 4.4 诊断边界与下一步
+- 带 stack 的 trace 在本栈上会 abort（§2.10），算子级热点无法再往下定位；
+  RoPE 受「精度不变」约束不能从 f64 降到 f32，所以“减算子”的改写也缺少入口。
+- 因此新增优化的空间基本关闭；后续轮次以**保持结论可信**为主：
+  同一小时内背靠背复测开箱 vs 最优配置、维护 `OPTIMIZATION.md`、清理无用 trace。
 - 任何新改动仍然用「同一小时内背靠背 + 多次运行中位数」判定。
 
 ### 4.5 判定口径
