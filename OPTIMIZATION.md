@@ -258,20 +258,26 @@ DeepSpeed 的逐模块 pre/post-backward hook（约 21 ms/步）和 GEMM/concat 
 
 ## 4. 结论与待办
 
-- 验收线已提高：目标改为 **< 1.9 s/step**。当前稳定水平 **约 1920~1975 ms**（全部已接受优化，−34~36%），
-  已低于 2.0 s 但距离 1.9 s 还差 **1~4%**。
-- 单次运行的 P50 噪声约 ±2%（同配置 1919.1 / 1968.3），因此 1.9 s 的判定必须用多次运行的中位数，
-  后续每接受一个优化点都会同时记录复测值。
-- 已确认的下一个瓶颈：`encode_video`（冻结 VAE）**278.6 ms/步**，且该调用在 host 侧阻塞约 290 ms
-  （muDNN 逐算子同步，不是纯 GPU 等待）。侧流预取把阻塞点从 prepare 段搬到预取段（记录 9），
-  线程化预取在同一 MUSA 栈上触发 SIGSEGV（记录 9 备注），因此下一步需要从 VAE 本身或
-  host 侧同步入手，而不是继续挪线程/流。
-- 新发现：`prepare_inputs`（冻结 VAE + 帧预处理）每步约 **302 ms**（见 `prepare_times.json`），
-  占 forward 的 29%；其中 VAE 卷积约 133 ms，其余是帧转换/条件构造的 CPU 时间。这是下一个主攻方向。
-- 主要空间（按 2.4/2.5 的证据排序）：optimizer 的持久参数回收（185 ms 纯 latency）、
-  forward/backward 的 elementwise+copy/cat 小 kernel、ZeRO-3 的 AllGather/ReduceScatter。
-- 后续每条优化追加到第 3 节，并在第 4 节更新当前最好 P50 与剩余差距。
-- 下一轮方向：图捕获（记录 15）与 DiT block compile（记录 16）都已证伪，环境变量与图/编译两条路都用尽。
-  剩下的 40~70 ms 只能从**手工算子级**改动里找（RoPE FP64 complex 乘 73 ms、concat/transpose 130 ms、
-  backward 的 69 ms bf16 IdentityOp、VAE 的 130 ms conv），且每次都要用多次运行中位数判定。
-- 当前判定口径：单次 P50 噪声 ±2%，**不能**用一次 1919 ms 的运行宣称达标；需要多次运行中位数 < 1.9 s。
+### 4.1 当前成绩
+- 开箱 P50 = **3008.5 ms**；当前最好单次 **1919.1 ms**、多次复测 1919–2012 ms，中位数约 **1950–1960 ms（−34~36 %）**。
+- 已接受并合并 **10 个**优化点（记录 0–7、10），拒绝 **9 个**（记录 5、8、9、11–16）。
+- 所有接受记录的 8 步 grad_norm 与开箱**完全一致**；loss 最大绝对差 ≤ 2.5e−4（相对 4e−5），精度未做任何降级。
+
+### 4.2 已用尽的优化空间
+1. **通信**：MCCL 通道/QP、`LL128` 协议、50M/100M/200M/300M 分桶、持久参数打包、一步内参数复用。
+2. **预处理**：文本 embedding 缓存、快速帧预处理、worker 帧转换、VAE 子批、prepare 侧流/线程预取。
+3. **显存/调度**：keep-gathered 常驻参数、host 同步延后、参数持久化阈值。
+4. **图/编译**：VAE MUSA graph 捕获（被驱动拒绝）、DiT block inductor 融合（+4.9 %）。
+
+结论：当前 step 已经基本 GPU-bound（trace 中 >3 ms 空闲仅 97 ms），环境变量级调优没有剩余空间。
+
+### 4.3 剩余空间（都需要算子级改动）
+- RoPE 的 FP64 complex 乘（前反向共 73 ms；精度锁定，不能降到 f32）。
+- concat/transpose 类 copy kernel（前反向约 130 ms）。
+- backward 中 69 ms 的 bf16 `IdentityOp`（无 stack 暂未定位）。
+- VAE conv 122 ms 与其余 elementwise。
+- DeepSpeed 逐模块 pre/post-backward hook（trace 归因约 21 ms/步）。
+
+### 4.4 判定口径
+- 单次 P50 噪声约 ±2 %，**达标必须用多次运行的中位数 < 1.9 s**；每接受一个优化点都同时记录复测值。
+- 所有失败尝试都按「拒绝」保留在本文件里，代码回退到对应 main 版本。
