@@ -236,12 +236,13 @@ DeepSpeed 的逐模块 pre/post-backward hook（约 21 ms/步）和 GEMM/concat 
 | 15 | 2026-12-05 | `OPENWAM_VAE_GRAPH=1` | 把冻结 VAE 的 8 步编码捕获成一张 MUSA graph，用一次 replay 消掉 9 个时间块之间的 host 阻塞 | warmup 3 次后 `torch.cuda.graph` 捕获，输入/输出用静态缓冲 + clone | — | — | — | **拒绝**：MUSA 在捕获时报 `operation not permitted when stream is capturing`（VAE 路径内的 muDNN workspace 分配不是 graph-safe），已捕获失败后回退原路径；同时修掉了失败后每步重试的 bug |
 | 16 | 2026-12-05 | `OPENWAM_COMPILE_DIT_BLOCK=1` | 用 inductor 融合 DiT block 的 elementwise（前向约 5000 个小 kernel） | `torch.compile(DiTBlock.forward/MLP.forward, dynamic=False, fullgraph=False)`，编译发生在第一个预热步 | 2012.4（累计） | **+4.9%**（对比 1919.1，比 1960 中位数也 +2.6%） | grad_norm 完全一致；loss 最大绝对差 6e−5 | **拒绝**：backward 826→889 ms，融合收益被编译后图切分/dispatch 抵消 |
 | 17 | 2026-12-05 | `OPENWAM_ZERO3_MAX_LIVE_PARAMS=2000000000` | 减小常驻参数上限，让 forward 的参数 gather 变成「前面按需 + 后面 prefetch」从而与计算重叠 | 常驻上限 60 亿 → 20 亿元素，其余不变 | 2219.1（累计） | **+15.1%**（对比 1919.1） | grad_norm 一致 | **拒绝**：backward 826→1027 ms，超出常驻上限的参数在 backward 被重新 gather，说明 60 亿（全量常驻）才是必需 |
+| 18 | 2026-12-05 | `OPENWAM_FOREACH_PACK=1` | 把持久参数打包 gather 里 1038 次逐参数 `copy_` 换成一次 `torch._foreach_copy_` | 只改打包 gather 的内部拷贝方式 | 1984.8（累计） | −0.6 %（对比背靠背的 1997.6，噪声内） | grad_norm 完全一致；loss 最大绝对差 7e−5 | **拒绝**：optimizer 阶段 155.1 vs 153 ms 无变化，说明这 1038 次拷贝不是瓶颈 |
 
 > 从记录 3 起，P50 是「叠加在该条之前所有已接受优化之上」的累计值，括号里给出对比基准；
 > 记录 1、2 是相对开箱的单项值。每条记录都对应一个可用环境变量开关的改动，
 > 默认（不设环境变量）行为与开箱完全一致；loss/grad_norm 偏差超过 1% 的改动必须回退到 main 并记录「拒绝」。
 
-> 记录 5、8、9、11、12、13、14、15、16、17 是被拒绝的尝试：MCCL 通道/QP 调大后 P50 反而 +3.2%，MCCL 协议换 LL128 后 +3.7%，
+> 记录 5、8、9、11、12、13、14、15、16、17、18 是被拒绝的尝试：MCCL 通道/QP 调大后 P50 反而 +3.2%，MCCL 协议换 LL128 后 +3.7%，
 > 说明当前 16 卡 all-gather/reduce-scatter 更适合默认配置；`OPENWAM_MCCL_EXTRA` 透传开关保留在
 > `repro.py` 里供后续实验。分桶往细里调（50M）也明显变慢，100M 是当前最优。
 
@@ -275,7 +276,7 @@ DeepSpeed 的逐模块 pre/post-backward hook（约 21 ms/步）和 GEMM/concat 
 
 ### 4.1 当前成绩
 - 开箱 P50 = **3008.5 ms**；当前最好单次 **1919.1 ms**、多次复测 1919–2012 ms，中位数约 **1950–1960 ms（−34~36 %）**。
-- 已接受并合并 **10 个**优化点（记录 0–7、10），拒绝 **10 个**（记录 5、8、9、11–17）。
+- 已接受并合并 **10 个**优化点（记录 0–7、10），拒绝 **11 个**（记录 5、8、9、11–18）。
 - **时段差异**：同一最优配置在不同时段复测为 1919.1 / 1968.3 / 1984.1 / 1997.6 / 2024.7 ms（±3 %），
   因此所有 A/B 都是同一小时内背靠背跑；最近的背靠背复测（§2.9）给出开箱 2961.0 → 优化后 1997.6 ms（−32.5 %）。
   绝对达标判定必须使用同一时段的多次运行中位数，不能拿几小时前的 1919 与现在的 2025 直接比。
@@ -297,6 +298,12 @@ DeepSpeed 的逐模块 pre/post-backward hook（约 21 ms/步）和 GEMM/concat 
 - VAE conv 122 ms 与其余 elementwise。
 - DeepSpeed 逐模块 pre/post-backward hook（trace 归因约 21 ms/步）。
 
-### 4.4 判定口径
+### 4.4 下一轮的具体计划
+- 用 `--with-stack` 抓一次**带 Python 调用栈**的 trace（只跑 2–4 个计时步，控制在 GB 级），
+  把 69 ms 的 bf16 `IdentityOp`、130 ms 的 concat/transpose 精确定位到具体 Python 行；
+  只有定位到具体代码才有希望做“减算子”的改写（RoPE 受精度约束不能降 f32）。
+- 任何新改动仍然用「同一小时内背靠背 + 多次运行中位数」判定。
+
+### 4.5 判定口径
 - 单次 P50 噪声约 ±2 %，**达标必须用多次运行的中位数 < 1.9 s**；每接受一个优化点都同时记录复测值。
 - 所有失败尝试都按「拒绝」保留在本文件里，代码回退到对应 main 版本。
