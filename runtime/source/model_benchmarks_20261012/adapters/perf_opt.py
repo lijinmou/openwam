@@ -96,17 +96,18 @@ def install_fast_video_preprocess():
 
 
 def install_packed_persistent_allgather():
-    """One all-gather for the whole persistent-parameter set.
+    """One all-gather per shard-size group for the persistent parameters.
 
     DeepSpeed's ``_post_step`` restores the parameters marked ``ds_persist`` with
     ``_allgather_params_coalesced``, which still issues one collective per small
-    parameter.  With ~1000 params this is latency bound (~180 ms/step on two
-    nodes).  Packing the shards into one flat collective preserves the exact
-    values while removing the per-call latency.
+    parameter.  With ~1000 params this is latency bound (~185 ms/step on two
+    nodes).  Grouping equal-sized shards packs each group into one collective;
+    a single transpose-copy restores DeepSpeed's per-parameter layout, so no
+    per-parameter copy kernels are needed.
     """
     import torch
     import torch.distributed as dist
-    from deepspeed.runtime.zero.partition_parameters import ZeroParamCoordinator
+    from deepspeed.runtime.zero.partition_parameters import Init as ZeroParamCoordinator
 
     if getattr(ZeroParamCoordinator, "_openwam_packed_allgather", False):
         return
@@ -119,23 +120,20 @@ def install_packed_persistent_allgather():
         groups = {}
         for param in param_list:
             group = self.get_partition_dp_group(param)
-            groups.setdefault((id(group), param.dtype), (group, []))[1].append(param)
+            key = (id(group), param.dtype, param.ds_tensor.ds_numel)
+            groups.setdefault(key, (group, []))[1].append(param)
         for group, params in groups.values():
             world = dist.get_world_size(group=group)
-            sizes = [p.ds_tensor.ds_numel for p in params]
-            widest = max(sizes)
-            packed_in = torch.zeros(len(params) * widest, dtype=params[0].dtype,
-                                    device=self.local_device)
+            count, size = len(params), params[0].ds_tensor.ds_numel
+            dtype = params[0].dtype
+            packed_in = torch.empty(count * size, dtype=dtype, device=self.local_device)
             for index, param in enumerate(params):
-                size = sizes[index]
-                packed_in[index * widest:index * widest + size].copy_(param.ds_tensor.data.reshape(-1))
-            packed_out = torch.zeros(len(params) * widest * world, dtype=params[0].dtype,
-                                     device=self.local_device)
+                packed_in[index * size:(index + 1) * size].copy_(param.ds_tensor.data.reshape(-1))
+            packed_out = torch.empty(count * size * world, dtype=dtype, device=self.local_device)
             dist.all_gather_into_tensor(packed_out, packed_in, group=group)
-            view = packed_out.view(len(params), world, widest)
+            merged = packed_out.view(world, count, size).transpose(0, 1).contiguous().view(count, world * size)
             for index, param in enumerate(params):
-                flat = view[index].reshape(-1)[:param.ds_numel]
-                param.data = flat.view(param.ds_shape)
+                param.data = merged[index][:param.ds_numel].view(param.ds_shape)
         return None
 
     ZeroParamCoordinator._allgather_params_coalesced = packed
