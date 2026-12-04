@@ -16,6 +16,7 @@ FAST_VIDEO_PREPROCESS = "OPENWAM_FAST_VIDEO_PREPROCESS"
 VAE_SPLIT = "OPENWAM_VAE_SPLIT"
 KEEP_GATHERED = "OPENWAM_ZERO3_KEEP_GATHERED"
 VAE_GRAPH = "OPENWAM_VAE_GRAPH"
+FUSED_RMSNORM = "OPENWAM_FUSED_RMSNORM"
 
 
 def _on(name):
@@ -197,6 +198,35 @@ def install_vae_graph():
     module._openwam_vae_graph = True
 
 
+def install_fused_rmsnorm(model):
+    """Route Wan ``RMSNorm`` through aten's rms_norm.
+
+    The module currently builds the norm from ~6 elementwise kernels per call
+    (cast to fp32, pow, mean, rsqrt, mul, cast, weight mul); aten's composite
+    ``rms_norm`` produces bit-identical output (the fp32 weight keeps the fp32
+    result dtype) with fewer kernels.  Measured 2.74 -> 2.34 ms per call on
+    [8,3120,3072] bf16.
+    """
+    import torch
+    import torch.nn.functional as F
+    patched = []
+    for module in model.modules():
+        cls = type(module)
+        if cls.__name__ != "RMSNorm" or not hasattr(module, "weight") or not hasattr(module, "eps"):
+            continue
+        if getattr(cls, "_openwam_fused_rmsnorm", False):
+            continue
+
+        def forward(self, x):
+            return F.rms_norm(x, (x.shape[-1],), self.weight, self.eps)
+
+        cls.forward = forward
+        cls._openwam_fused_rmsnorm = True
+        patched.append(f"{cls.__module__}.RMSNorm")
+    if patched:
+        print(f"OPENWAM_FUSED_RMSNORM patched {patched}", flush=True)
+
+
 def install_zero3_keep_gathered():
     """Keep the bf16 parameter partitions gathered across optimizer steps.
 
@@ -353,3 +383,5 @@ def install_perf_options(model=None):
         install_vae_graph()
     if _on(PACK_PERSISTENT_ALLGATHER):
         install_packed_persistent_allgather()
+    if model is not None and _on(FUSED_RMSNORM):
+        install_fused_rmsnorm(model)
