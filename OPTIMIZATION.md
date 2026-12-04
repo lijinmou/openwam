@@ -159,6 +159,11 @@ ReduceScatter 从 121 ms 升到 182 ms。也就是说跨机新增的时间基本
 即 prepare 的约 290 ms 里 **278 ms 是 VAE**，这是当前最大的单块；由于 color jitter 让每步像素不同，
 latent 不能跨步缓存。
 
+离线微基准（随机权重、同形状）进一步显示：`batch_encode` 的 host 侧调用会阻塞到 GPU 完成
+（`enqueue == sync_total`），原因是 VAE 的 feature cache 在 9 个时间块上单调增长，分配器增长时会
+同步；把 batch 拆成 4/2 份可以成倍降低峰值显存，且**输出逐位相同**（`max_abs_diff=0`），
+但单次 VAE 的 GPU 时间基本不变（276~278 ms），所以只能算小幅收益，真正的收益要看整步。
+
 ## 3. 优化记录
 
 | # | 日期 | 环境变量 | 优化点 | 机制 | P50（ms） | 相对基线 | loss/grad 校验 | 结论 |
@@ -173,12 +178,14 @@ latent 不能跨步缓存。
 | 7 | 2026-12-04 | `OPENWAM_WORKER_FRAMES=1` | 在 dataloader worker 里把视频帧转成 uint8 数组 | 原来 264 帧的 `np.asarray(PIL)` 在每步 prepare 阶段的主进程内联完成；改为 worker（提前 2 个 batch、4 个 worker 并行）完成，主进程只做一次 `np.stack`。`WorkerFrame` 保留 `mode`/`size`/`tobytes`，warmup digest 逐字节不变 | **1973.5**（累计） | −0.6%（对比 1985.7，接近噪声） | grad_norm 完全一致；loss 最大绝对差 1.5e−4（相对 4.8e−5） | 接受（小幅） |
 | 8 | 2026-12-04 | `OPENWAM_PREPARE_OVERLAP=1`（步末预取版） | 把下一步的 VAE 预处理放到侧流，与当前步 optimizer 尾巴重叠 | 步末启动侧流 VAE，下一步 forward 前 wait event | 1991.0（累计） | **+0.9%**（对比 1973.5） | grad_norm 一致 | **拒绝**：步末 GPU 已接近空闲，等待仍落在下一步计时里 |
 | 9 | 2026-12-05 | `OPENWAM_PREPARE_OVERLAP=1`（forward 后侧流预取） | 在 forward 之后、backward 之前用侧流启动下一步的 VAE | 侧流 + 非阻塞 H2D；`prepare_times` 显示 prepare 已被完全遮住（0 ms），但侧流调用本身仍在主线程阻塞约 293 ms，阻塞点只是从 prepare 段搬到预取段 | 1946.4（累计） | −1.4%（对比 1973.5，处于噪声内） | grad_norm 一致；loss 最大绝对差 1.6e−4 | **拒绝**：净收益在噪声内；线程化预取在同一 MUSA 栈上触发 SIGSEGV，放弃 |
+| 10 | 2026-12-05 | `OPENWAM_VAE_SPLIT=4` | 冻结 Wan VAE 按 4 样本子批编码：峰值显存降到 1/4，减少分配器增长/同步 | 包装 `wan.encode.encode_video`，逐子批调用后 `torch.cat`；子批之间无跨样本算子，端到端逐位相同（微基准 `max_abs_diff=0`） | 1919.1（累计） | **−2.8%**（对比 1973.5） | grad_norm 完全一致；loss 最大绝对差 2.0e−5 | 接受（VAE latent 逐位一致，风险仅多几次调用） |
+| 11 | 2026-12-05 | `MCCL_PROTO=LL128` | 换 MCCL 协议，尝试降低集合通信延迟 | 直接透传 `MCCL_PROTO`，其余与 #10 相同 | 1990.5（累计） | **+3.7%**（对比 1919.1） | grad_norm 一致 | **拒绝**：backward 826→865 ms、forward 949→968 ms，协议切换后更慢 |
 
 > 从记录 3 起，P50 是「叠加在该条之前所有已接受优化之上」的累计值，括号里给出对比基准；
 > 记录 1、2 是相对开箱的单项值。每条记录都对应一个可用环境变量开关的改动，
 > 默认（不设环境变量）行为与开箱完全一致；loss/grad_norm 偏差超过 1% 的改动必须回退到 main 并记录「拒绝」。
 
-> 记录 5、8、9 是被拒绝的尝试：MCCL 通道/QP 调大后 P50 反而 +3.2%，说明当前 16 卡
+> 记录 5、8、9、11 是被拒绝的尝试：MCCL 通道/QP 调大后 P50 反而 +3.2%，说明当前 16 卡
 > all-gather/reduce-scatter 更适合默认的通道数；`OPENWAM_MCCL_EXTRA` 透传开关保留在 `repro.py` 里供后续实验。
 
 > 记录 2 的第一版实现（打包后逐 rank、逐参数 copy 回 `param.data`）产生了 1.6 万个小 copy kernel，
@@ -197,6 +204,7 @@ latent 不能跨步缓存。
 | #1+#2+#3+#4 | 再开帧预处理 | **2317.4** | **−23.0%** | forward 1073 / backward 1089 / optimizer 152 |
 | #1+#2+#3+#4+#6 | 再开参数一步内复用 | **1985.7** | **−34.0%** | forward 1036 / backward 795 / optimizer 158 |
 | 全部（含 #7） | 再开 worker 帧转换 | **1973.5** | **−34.4%** | forward 958 / backward 861 / optimizer 154；prepare 302→288 ms |
+| 全部（含 #10） | 再开 VAE 子批（4 样本） | **1919.1** | **−36.2%** | forward 949 / backward 826 / optimizer 153；VAE 278.6→276.6 ms |
 
 所有接受记录的 8 步 grad_norm 与开箱完全一致；最大 loss 绝对差 1.27e−4（相对 4.0e−5），
 远小于 1% 判据。参数一步内复用没有抬高峰值显存（peak reserved 65.8 → 65.9 GB），
@@ -207,8 +215,8 @@ latent 不能跨步缓存。
 
 ## 4. 结论与待办
 
-- 验收线已提高：目标改为 **< 1.9 s/step**。当前最好 P50 = **1973.5 ms/step**（全部已接受优化，−34.4%），
-  已低于 2.0 s 但距离 1.9 s 还差 **3.9%**。
+- 验收线已提高：目标改为 **< 1.9 s/step**。当前最好 P50 = **1919.1 ms/step**（全部已接受优化，−36.2%），
+  已低于 2.0 s 但距离 1.9 s 还差约 **1%**（且单次运行噪声约 ±2%）。
 - 已确认的下一个瓶颈：`encode_video`（冻结 VAE）**278.6 ms/步**，且该调用在 host 侧阻塞约 290 ms
   （muDNN 逐算子同步，不是纯 GPU 等待）。侧流预取把阻塞点从 prepare 段搬到预取段（记录 9），
   线程化预取在同一 MUSA 栈上触发 SIGSEGV（记录 9 备注），因此下一步需要从 VAE 本身或
