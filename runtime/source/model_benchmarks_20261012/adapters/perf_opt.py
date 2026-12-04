@@ -14,6 +14,7 @@ TEXT_EMBED_CACHE = "OPENWAM_TEXT_EMBED_CACHE"
 PACK_PERSISTENT_ALLGATHER = "OPENWAM_ZERO3_PACK_PERSIST_ALLGATHER"
 FAST_VIDEO_PREPROCESS = "OPENWAM_FAST_VIDEO_PREPROCESS"
 VAE_SPLIT = "OPENWAM_VAE_SPLIT"
+KEEP_GATHERED = "OPENWAM_ZERO3_KEEP_GATHERED"
 
 
 def _on(name):
@@ -128,6 +129,30 @@ def install_vae_split():
 
     module.encode_video = encode_video
     module._openwam_vae_split = True
+
+
+def install_zero3_keep_gathered():
+    """Keep the bf16 parameter partitions gathered across optimizer steps.
+
+    ZeRO-3 frees every full parameter at the start of ``optimizer.step()`` and
+    re-gathers ~12 GB at the next forward, which is a pure 106 ms collective.
+    Skipping the release keeps ``ds_status`` AVAILABLE so the next gather is a
+    no-op; the optimizer still writes the updated slices back into the gathered
+    tensors.  Costs ~11 GiB of resident bf16 weights for the whole step.
+    """
+    try:
+        from deepspeed.runtime.zero import stage3
+    except Exception:
+        return
+    cls = getattr(stage3, "DeepSpeedZeroOptimizer_Stage3", None) or getattr(stage3, "Stage3ZeroOptimizer", None)
+    if cls is None or getattr(cls, "_openwam_keep_gathered", False):
+        return
+
+    def noop(self, *args, **kwargs):
+        return None
+
+    cls._partition_all_parameters = noop
+    cls._openwam_keep_gathered = True
 
 
 def install_packed_persistent_allgather():
@@ -256,5 +281,7 @@ def install_perf_options(model=None):
         install_fast_video_preprocess()
     if _on(VAE_SPLIT):
         install_vae_split()
+    if _on(KEEP_GATHERED):
+        install_zero3_keep_gathered()
     if _on(PACK_PERSISTENT_ALLGATHER):
         install_packed_persistent_allgather()

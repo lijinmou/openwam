@@ -164,6 +164,23 @@ latent 不能跨步缓存。
 同步；把 batch 拆成 4/2 份可以成倍降低峰值显存，且**输出逐位相同**（`max_abs_diff=0`），
 但单次 VAE 的 GPU 时间基本不变（276~278 ms），所以只能算小幅收益，真正的收益要看整步。
 
+### 2.7 当前配置（全部已接受优化）的双机 trace
+
+用 `tools/profile_trace.py`（`--no-with-stack --no-record-shapes`，4 预热 + 4 计时）在优化后的配置上重抓了一次双机 trace，
+按 cpu 阶段切分 kernel 时间（单步，profile 有额外开销，只看相对占比）：
+
+| 阶段 | span | kernel 总时长 | 最大的几项 |
+| --- | ---: | ---: | --- |
+| forward | 1060 ms | 732 ms | 参数 AllGather 106.5、VAE conv 106.1+16.3、GEMM 142、`CopyTranspose` 40.2、4 输入 `ConcatNy` 39.4、RoPE complex 乘 36.9、flash attn 18.5、`CopyLastContiguous` 18.2、2 输入 `ConcatNy` 16.8 |
+| backward | 1278 ms | 689 ms | GEMM 164、bf16 `IdentityOp` 69.3、ReduceScatter 65.8、RoPE complex 乘 36.1、ReduceABC（裁剪范数）35.0、4 输入 `ConcatNy` 34.4、fp32 Mul 34.1、flash attn bwd 28.0、bf16 Add/Mul 40 |
+| optimizer | 131 ms | 98 ms | `ReduceColumnShfl`（裁剪）21.3、AllReduce 12.0、multi_tensor AdamW ≈36 |
+
+结论：与开箱 trace 相比，forward 的 GEMM/elementwise 占比不变，**参数 AllGather 已经是一次 106 ms 的大集合通信**
+（而不是开箱时的一千多次小 gather）；剩下的可优化点集中在
+①VAE 的 conv/elementwise（约 130 ms）②RoPE 的 FP64 complex 乘（前反向共 73 ms）
+③各种 concat/transpose（前反向共约 130 ms）④backward 里 69 ms 的 bf16 `IdentityOp`。
+这四块都属于算子级改动，环境变量级调优的空间已经基本用完。
+
 ## 3. 优化记录
 
 | # | 日期 | 环境变量 | 优化点 | 机制 | P50（ms） | 相对基线 | loss/grad 校验 | 结论 |
@@ -181,12 +198,13 @@ latent 不能跨步缓存。
 | 10 | 2026-12-05 | `OPENWAM_VAE_SPLIT=4` | 冻结 Wan VAE 按 4 样本子批编码：峰值显存降到 1/4，减少分配器增长/同步 | 包装 `wan.encode.encode_video`，逐子批调用后 `torch.cat`；子批之间无跨样本算子，端到端逐位相同（微基准 `max_abs_diff=0`） | 1919.1（累计） | **−2.8%**（对比 1973.5）；复测 1968.3，**收益在噪声内** | grad_norm 完全一致；loss 最大绝对差 2.0e−5 | 接受（VAE latent 逐位一致，风险仅多几次调用） |
 | 11 | 2026-12-05 | `MCCL_PROTO=LL128` | 换 MCCL 协议，尝试降低集合通信延迟 | 直接透传 `MCCL_PROTO`，其余与 #10 相同 | 1990.5（累计） | **+3.7%**（对比 1919.1） | grad_norm 一致 | **拒绝**：backward 826→865 ms、forward 949→968 ms，协议切换后更慢 |
 | 12 | 2026-12-05 | `OPENWAM_ZERO3_{PREFETCH,REDUCE}_BUCKET=50000000` | 更细的通信分桶，试图让 ReduceScatter 更早与 backward 重叠 | 分桶 100M→50M | 2066.2（累计） | **+7.7%**（对比 1919.1，即使按复测 1968.3 也 +5.0%） | grad_norm 一致 | **拒绝**：bucket 数翻倍，集合通信调用开销明显变大 |
+| 13 | 2026-12-05 | `OPENWAM_ZERO3_KEEP_GATHERED=1` | 不在 optimizer.step 里释放全量 bf16 参数，省掉下一步 forward 的 106 ms 参数 AllGather | 把 stage3 的 `_partition_all_parameters` 置空，参数保持 AVAILABLE，优化器仍把更新写回已 gather 的切片 | 1933.6（累计） | −0.7%（对比 1919.1，噪声内） | grad_norm 完全一致；loss 最大绝对差 1.4e−5 | **拒绝**：optimizer 阶段确实 153→101 ms，但 forward/backward 变慢抵消（常驻 12 GB 参数压低可用显存），整步无收益 |
 
 > 从记录 3 起，P50 是「叠加在该条之前所有已接受优化之上」的累计值，括号里给出对比基准；
 > 记录 1、2 是相对开箱的单项值。每条记录都对应一个可用环境变量开关的改动，
 > 默认（不设环境变量）行为与开箱完全一致；loss/grad_norm 偏差超过 1% 的改动必须回退到 main 并记录「拒绝」。
 
-> 记录 5、8、9、11、12 是被拒绝的尝试：MCCL 通道/QP 调大后 P50 反而 +3.2%，MCCL 协议换 LL128 后 +3.7%，
+> 记录 5、8、9、11、12、13 是被拒绝的尝试：MCCL 通道/QP 调大后 P50 反而 +3.2%，MCCL 协议换 LL128 后 +3.7%，
 > 说明当前 16 卡 all-gather/reduce-scatter 更适合默认配置；`OPENWAM_MCCL_EXTRA` 透传开关保留在
 > `repro.py` 里供后续实验。分桶往细里调（50M）也明显变慢，100M 是当前最优。
 
@@ -231,3 +249,6 @@ latent 不能跨步缓存。
 - 主要空间（按 2.4/2.5 的证据排序）：optimizer 的持久参数回收（185 ms 纯 latency）、
   forward/backward 的 elementwise+copy/cat 小 kernel、ZeRO-3 的 AllGather/ReduceScatter。
 - 后续每条优化追加到第 3 节，并在第 4 节更新当前最好 P50 与剩余差距。
+- 下一轮方向（来自 2.7 的 trace）：VAE conv/elementwise（约 130 ms）、RoPE FP64 complex 乘（前反向 73 ms）、
+  concat/transpose（约 130 ms）、backward 的 69 ms bf16 `IdentityOp`；这些需要算子级改动，
+  并要用多次运行的中位数判定是否真的低于 1.9 s。
