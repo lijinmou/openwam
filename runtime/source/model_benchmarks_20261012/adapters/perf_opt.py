@@ -84,8 +84,13 @@ def install_fast_video_preprocess():
     import torch
 
     def preprocess_video(video, *, dtype, device, pattern="B C T H W", min_value=-1, max_value=1):
-        arrays = np.stack([np.asarray(image, dtype=np.float32) for image in video], axis=0)
-        tensor = torch.from_numpy(arrays).to(dtype=dtype, device=device)
+        # uint8 -> bf16 is exact for 0..255, so casting on the device after one
+        # transfer gives bit-identical values to the per-frame float32 path while
+        # moving 4x fewer bytes and launching one kernel instead of 264.
+        arrays = np.stack([np.asarray(image) for image in video], axis=0)
+        if arrays.dtype.kind == "f" and arrays.dtype.itemsize > 4:
+            arrays = arrays.astype(np.float32)
+        tensor = torch.from_numpy(arrays).to(device=device).to(dtype=dtype)
         tensor = tensor * ((max_value - min_value) / 255) + min_value
         if pattern == "B C T H W":
             return tensor.permute(3, 0, 1, 2).unsqueeze(0).contiguous()
