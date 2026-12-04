@@ -221,12 +221,13 @@ DeepSpeed 的逐模块 pre/post-backward hook（约 21 ms/步）和 GEMM/concat 
 | 14 | 2026-12-05 | `OPENWAM_DEFER_SYNC=1` | 把每步的 loss 有限性检查与 grad_norm `.item()` 延后到运行结束，避免 host 同步把异步队列排空 | runner 内改为只累积设备端张量，结尾统一读取（非有限 loss 仍由结尾检查拒绝） | 1984.1（累计） | +2.4%（对比 1919.1 最好值，噪声内偏慢） | grad_norm 完全一致；loss 最大绝对差 1.3e−5 | **拒绝**：trace 里的 47 ms `aten::norm` 空隙在非 profile 运行时并没有那么大，延后同步无收益 |
 | 15 | 2026-12-05 | `OPENWAM_VAE_GRAPH=1` | 把冻结 VAE 的 8 步编码捕获成一张 MUSA graph，用一次 replay 消掉 9 个时间块之间的 host 阻塞 | warmup 3 次后 `torch.cuda.graph` 捕获，输入/输出用静态缓冲 + clone | — | — | — | **拒绝**：MUSA 在捕获时报 `operation not permitted when stream is capturing`（VAE 路径内的 muDNN workspace 分配不是 graph-safe），已捕获失败后回退原路径；同时修掉了失败后每步重试的 bug |
 | 16 | 2026-12-05 | `OPENWAM_COMPILE_DIT_BLOCK=1` | 用 inductor 融合 DiT block 的 elementwise（前向约 5000 个小 kernel） | `torch.compile(DiTBlock.forward/MLP.forward, dynamic=False, fullgraph=False)`，编译发生在第一个预热步 | 2012.4（累计） | **+4.9%**（对比 1919.1，比 1960 中位数也 +2.6%） | grad_norm 完全一致；loss 最大绝对差 6e−5 | **拒绝**：backward 826→889 ms，融合收益被编译后图切分/dispatch 抵消 |
+| 17 | 2026-12-05 | `OPENWAM_ZERO3_MAX_LIVE_PARAMS=2000000000` | 减小常驻参数上限，让 forward 的参数 gather 变成「前面按需 + 后面 prefetch」从而与计算重叠 | 常驻上限 60 亿 → 20 亿元素，其余不变 | 2219.1（累计） | **+15.1%**（对比 1919.1） | grad_norm 一致 | **拒绝**：backward 826→1027 ms，超出常驻上限的参数在 backward 被重新 gather，说明 60 亿（全量常驻）才是必需 |
 
 > 从记录 3 起，P50 是「叠加在该条之前所有已接受优化之上」的累计值，括号里给出对比基准；
 > 记录 1、2 是相对开箱的单项值。每条记录都对应一个可用环境变量开关的改动，
 > 默认（不设环境变量）行为与开箱完全一致；loss/grad_norm 偏差超过 1% 的改动必须回退到 main 并记录「拒绝」。
 
-> 记录 5、8、9、11、12、13、14、15、16 是被拒绝的尝试：MCCL 通道/QP 调大后 P50 反而 +3.2%，MCCL 协议换 LL128 后 +3.7%，
+> 记录 5、8、9、11、12、13、14、15、16、17 是被拒绝的尝试：MCCL 通道/QP 调大后 P50 反而 +3.2%，MCCL 协议换 LL128 后 +3.7%，
 > 说明当前 16 卡 all-gather/reduce-scatter 更适合默认配置；`OPENWAM_MCCL_EXTRA` 透传开关保留在
 > `repro.py` 里供后续实验。分桶往细里调（50M）也明显变慢，100M 是当前最优。
 
@@ -260,12 +261,13 @@ DeepSpeed 的逐模块 pre/post-backward hook（约 21 ms/步）和 GEMM/concat 
 
 ### 4.1 当前成绩
 - 开箱 P50 = **3008.5 ms**；当前最好单次 **1919.1 ms**、多次复测 1919–2012 ms，中位数约 **1950–1960 ms（−34~36 %）**。
-- 已接受并合并 **10 个**优化点（记录 0–7、10），拒绝 **9 个**（记录 5、8、9、11–16）。
+- 已接受并合并 **10 个**优化点（记录 0–7、10），拒绝 **10 个**（记录 5、8、9、11–17）。
 - 所有接受记录的 8 步 grad_norm 与开箱**完全一致**；loss 最大绝对差 ≤ 2.5e−4（相对 4e−5），精度未做任何降级。
 
 ### 4.2 已用尽的优化空间
 1. **通信**：MCCL 通道/QP、`LL128` 协议、50M/100M/200M/300M 分桶、持久参数打包、一步内参数复用。
 2. **预处理**：文本 embedding 缓存、快速帧预处理、worker 帧转换、VAE 子批、prepare 侧流/线程预取。
+   常驻参数上限也验证过：20 亿元素（记录 17）会让 backward 重新 gather，60 亿（全量）是必需配置。
 3. **显存/调度**：keep-gathered 常驻参数、host 同步延后、参数持久化阈值。
 4. **图/编译**：VAE MUSA graph 捕获（被驱动拒绝）、DiT block inductor 融合（+4.9 %）。
 
