@@ -146,6 +146,19 @@ backward 40%、optimizer 12%** 是全部优化空间。
 ReduceScatter 从 121 ms 升到 182 ms。也就是说跨机新增的时间基本都花在通信上，
 `forward`/`backward` 的 kernel 构成与单机一致。
 
+### 2.6 prepare_inputs 明细（冻结预处理）
+
+`OPENWAM_PREPARE_TIMER=1` 同时输出 `prepare_times.json`（整段）和 `prepare_detail.json`（分段）：
+
+| 段 | 每步耗时 |
+| --- | ---: |
+| `encode_video`（冻结 Wan VAE encode，8×33 帧 384×320） | **278.6 ms** |
+| `preprocess_video`（帧 stack/cast/H2D，每样本一次 ×8） | 约 10 ms（worker 帧转换后） |
+| `encode_text`（UMT5，命中缓存后） | ≈ 0 ms（只有冷启动一次 7.1 s） |
+
+即 prepare 的约 290 ms 里 **278 ms 是 VAE**，这是当前最大的单块；由于 color jitter 让每步像素不同，
+latent 不能跨步缓存。
+
 ## 3. 优化记录
 
 | # | 日期 | 环境变量 | 优化点 | 机制 | P50（ms） | 相对基线 | loss/grad 校验 | 结论 |
@@ -158,12 +171,14 @@ ReduceScatter 从 121 ms 升到 182 ms。也就是说跨机新增的时间基本
 | 5 | 2026-12-04 | `MCCL_IB_QPS_PER_CONNECTION=4`、`MCCL_MIN_NCHANNELS=8`、`MCCL_MAX_NCHANNELS=16` | MCCL 通道/QP 调参 | 试图用更多 channel 和 QP 提高跨机 collective 带宽 | 2391.8（累计 A+B+C+D） | **+3.2%**（对比 2317.4） | grad_norm 一致 | **拒绝**：更慢，已回退 |
 | 6 | 2026-12-04 | `OPENWAM_ZERO3_MAX_LIVE_PARAMS=6000000000`、`OPENWAM_ZERO3_MAX_REUSE_DISTANCE=1000000000` | 一步内保留已 gather 的参数，消除 backward 的重复 AllGather | 默认 `max_reuse_distance=0`、`max_live_parameters=2 亿元素`，参数用完即释放，backward 需要把 12 GB 参数重新 AllGather 一遍；把常驻上限提到 60 亿元素（12 GB）、reuse distance 拉到 1e9 后，forward 已 gather 的参数在 backward 直接复用 | **1985.7**（累计） | **−14.3%**（对比 2317.4） | grad_norm 完全一致；loss 最大绝对差 1.27e−4（相对 4.0e−5） | 接受 |
 | 7 | 2026-12-04 | `OPENWAM_WORKER_FRAMES=1` | 在 dataloader worker 里把视频帧转成 uint8 数组 | 原来 264 帧的 `np.asarray(PIL)` 在每步 prepare 阶段的主进程内联完成；改为 worker（提前 2 个 batch、4 个 worker 并行）完成，主进程只做一次 `np.stack`。`WorkerFrame` 保留 `mode`/`size`/`tobytes`，warmup digest 逐字节不变 | **1973.5**（累计） | −0.6%（对比 1985.7，接近噪声） | grad_norm 完全一致；loss 最大绝对差 1.5e−4（相对 4.8e−5） | 接受（小幅） |
+| 8 | 2026-12-04 | `OPENWAM_PREPARE_OVERLAP=1`（步末预取版） | 把下一步的 VAE 预处理放到侧流，与当前步 optimizer 尾巴重叠 | 步末启动侧流 VAE，下一步 forward 前 wait event | 1991.0（累计） | **+0.9%**（对比 1973.5） | grad_norm 一致 | **拒绝**：步末 GPU 已接近空闲，等待仍落在下一步计时里 |
+| 9 | 2026-12-05 | `OPENWAM_PREPARE_OVERLAP=1`（forward 后侧流预取） | 在 forward 之后、backward 之前用侧流启动下一步的 VAE | 侧流 + 非阻塞 H2D；`prepare_times` 显示 prepare 已被完全遮住（0 ms），但侧流调用本身仍在主线程阻塞约 293 ms，阻塞点只是从 prepare 段搬到预取段 | 1946.4（累计） | −1.4%（对比 1973.5，处于噪声内） | grad_norm 一致；loss 最大绝对差 1.6e−4 | **拒绝**：净收益在噪声内；线程化预取在同一 MUSA 栈上触发 SIGSEGV，放弃 |
 
 > 从记录 3 起，P50 是「叠加在该条之前所有已接受优化之上」的累计值，括号里给出对比基准；
 > 记录 1、2 是相对开箱的单项值。每条记录都对应一个可用环境变量开关的改动，
 > 默认（不设环境变量）行为与开箱完全一致；loss/grad_norm 偏差超过 1% 的改动必须回退到 main 并记录「拒绝」。
 
-> 记录 5 是唯一一次被拒绝的尝试：MCCL 通道/QP 调大后 P50 反而 +3.2%，说明当前 16 卡
+> 记录 5、8、9 是被拒绝的尝试：MCCL 通道/QP 调大后 P50 反而 +3.2%，说明当前 16 卡
 > all-gather/reduce-scatter 更适合默认的通道数；`OPENWAM_MCCL_EXTRA` 透传开关保留在 `repro.py` 里供后续实验。
 
 > 记录 2 的第一版实现（打包后逐 rank、逐参数 copy 回 `param.data`）产生了 1.6 万个小 copy kernel，
@@ -192,10 +207,12 @@ ReduceScatter 从 121 ms 升到 182 ms。也就是说跨机新增的时间基本
 
 ## 4. 结论与待办
 
-- **目标已达成**：当前最好 P50 = **1973.5 ms/step**（全部优化，−34.4%），已低于 2.0 s，
-  且连续两次运行都低于 2 s（1985.7 / 1973.5）。
-- 继续优化的空间：prepare（冻结 VAE + 帧预处理）仍占 288 ms，其中 VAE 卷积约 133 ms；
-  DiT forward 约 670 ms，backward 861 ms，optimizer 154 ms。
+- 验收线已提高：目标改为 **< 1.9 s/step**。当前最好 P50 = **1973.5 ms/step**（全部已接受优化，−34.4%），
+  已低于 2.0 s 但距离 1.9 s 还差 **3.9%**。
+- 已确认的下一个瓶颈：`encode_video`（冻结 VAE）**278.6 ms/步**，且该调用在 host 侧阻塞约 290 ms
+  （muDNN 逐算子同步，不是纯 GPU 等待）。侧流预取把阻塞点从 prepare 段搬到预取段（记录 9），
+  线程化预取在同一 MUSA 栈上触发 SIGSEGV（记录 9 备注），因此下一步需要从 VAE 本身或
+  host 侧同步入手，而不是继续挪线程/流。
 - 新发现：`prepare_inputs`（冻结 VAE + 帧预处理）每步约 **302 ms**（见 `prepare_times.json`），
   占 forward 的 29%；其中 VAE 卷积约 133 ms，其余是帧转换/条件构造的 CPU 时间。这是下一个主攻方向。
 - 主要空间（按 2.4/2.5 的证据排序）：optimizer 的持久参数回收（185 ms 纯 latency）、
