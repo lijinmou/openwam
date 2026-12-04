@@ -1,14 +1,21 @@
-"""双机 16 卡 OpenWAM 训练 + 单步 torch.profiler trace（全参数）。
+"""
+双机 16 卡 OpenWAM 训练 + 单步 torch.profiler trace。
 
 与复现包的区别：
-  - 默认 3 个预热步 + 4 个计时步（共 7 次优化器更新）。第 3 步开始时启动
-    profiler、结束后停止，因此这一被采样的步落在预热窗口内，不会污染计时窗口；
-  - profiler 全参数打开：CPU+MUSA activities、record_shapes、profile_memory、
-    with_stack、with_modules、with_flops，并启用 profiler 的 verbose 实验选项；
-  - 仅 rank 0 采集，trace 与 key_averages 文本写到 --output 目录。
+  - 默认 2 个预热步 + 4 个计时步（共 6 次优化器更新）；
+  - 采样窗口是 runner 的 `Phase("cpu_step")`（取数 + H2D + 前向 + 反向 + 更新），
+    与 cuda_steps_r*.json 的计时口径一致，因此 trace 跨度可与步时直接对比；
+  - 写法对齐 profile_train.py 示例：torch.profiler.schedule(wait=2, warmup=0,
+    active=1, repeat=1) 跳 2 步、只采第 3 步，每个 cpu_step 结束调用
+    profiler.step()，并用 record_function 标注各 phase；
+  - activities 强制要求 ProfilerActivity.MUSA（缺了直接报错）；record_shapes、
+    with_stack、with_modules、with_flops、verbose 实验选项默认开；
+    profile_memory 默认关（用 --profile-memory 打开，会记录显存分配/释放事件）；
+  - 仅 global rank 0 采集；trace 与 key_averages 文本写到 --output 目录；
+    导出放在进程退出时执行（全迭代 + 全量 stack 的 trace 是 GB 级）。
 
-trace 只用于诊断。计时是否正常，用同一份输出里的 cuda_steps_r*.json 与
-复现包的 2/4 窗口结果对比即可。
+注意：trace 里只有 rank 0 自己的耗时，不是 16 个 rank 的最慢值；验收口径的
+"每步最慢 rank" 仍要从各 rank 的 cuda_steps_r*.json 取 max。
 
 用法（两台机器各一条，输出目录必须不存在）：
 
@@ -36,72 +43,163 @@ import repro  # noqa: E402
 from model_benchmarks_20261012.adapters.contract import RunSpec  # noqa: E402
 from model_benchmarks_20261012.adapters.replay import make_plan, validate_plan  # noqa: E402
 
-HOOK = """
+HOOK = r"""
+import atexit
 import os
 
 _TRACE_RANK = os.environ.get("RANK")
 _TRACE_OUT = os.environ.get("TRACE_OUT")
+_TRACE_SCOPE = os.environ.get("TRACE_SCOPE", "step")
+_TRACE_PROFILE_MEMORY = os.environ.get("TRACE_PROFILE_MEMORY", "0") == "1"
+
 if _TRACE_RANK == "0" and _TRACE_OUT:
+    # 按 torch_musa 优化文档与 profile_train.py 示例：torch_musa 必须早于 torch.profiler。
     import torch
-    import deepspeed
+    import torch_musa  # noqa: F401
+    from model_benchmarks_20261012.adapters.instrumentation import Phase
 
-    _orig_step = deepspeed.DeepSpeedEngine.step
-    _state = {"calls": 0, "prof": None}
+    _state = {"cm": None, "prof": None, "ready": False}
 
-    def _start_profiler():
-        options = dict(
-            activities=list(torch.profiler.supported_activities()),
+    def _activities():
+        musa = getattr(torch.profiler.ProfilerActivity, "MUSA", None)
+        if musa is None:
+            raise RuntimeError(
+                "torch.profiler.ProfilerActivity.MUSA is unavailable; "
+                "import torch_musa before torch.profiler")
+        return [torch.profiler.ProfilerActivity.CPU, musa]
+
+    def _experimental_config():
+        profiler_c = getattr(getattr(torch, "_C", None), "_profiler", None)
+        config_cls = getattr(profiler_c, "_ExperimentalConfig", None)
+        if config_cls is None:
+            return None
+        try:
+            return config_cls(verbose=True)
+        except TypeError:
+            return config_cls()
+
+    def _on_trace_ready(prof):
+        # 与示例的 on_trace_ready 同位置；这里只保存对象，GB 级写盘放到进程退出，
+        # 避免导出时间落进被采样步。
+        _state["prof"] = prof
+        _state["ready"] = True
+
+    def _flush():
+        if not _state["ready"] or _state["prof"] is None:
+            return
+        try:
+            cm = _state["cm"]
+            if cm is not None:
+                try:
+                    cm.__exit__(None, None, None)
+                except Exception:
+                    pass
+            prof = _state["prof"]
+            os.makedirs(_TRACE_OUT, exist_ok=True)
+            prof.export_chrome_trace(os.path.join(_TRACE_OUT, "openwam_trace_r0.json"))
+            for metric in ("self_device_time_total", "self_musa_time_total", "self_cpu_time_total"):
+                try:
+                    prof.export_stacks(os.path.join(_TRACE_OUT, "openwam_stacks_r0.txt"), metric)
+                    break
+                except Exception:
+                    continue
+            sort_by = "self_device_time_total"
+            for candidate in ("self_device_time_total", "self_musa_time_total", "self_cpu_time_total"):
+                try:
+                    prof.key_averages().table(sort_by=candidate, row_limit=1)
+                    sort_by = candidate
+                    break
+                except Exception:
+                    continue
+            with open(os.path.join(_TRACE_OUT, "openwam_trace_key_averages_r0.txt"), "w") as handle:
+                handle.write(prof.key_averages(group_by_input_shape=True).table(
+                    sort_by=sort_by, row_limit=200))
+                handle.write("\n\n== group_by_stack_n=5 ==\n")
+                handle.write(prof.key_averages(group_by_stack_n=5).table(
+                    sort_by=sort_by, row_limit=50))
+        except Exception as exc:
+            with open(os.path.join(_TRACE_OUT, "trace_export_error.txt"), "w") as handle:
+                handle.write(repr(exc))
+
+    atexit.register(_flush)
+
+    def _start():
+        profiler = torch.profiler.profile(
+            activities=_activities(),
+            # 与示例相同：wait->warmup->active 循环，wait=2 跳过前 2 步，
+            # active=1 只采第 3 步，repeat=1。
+            schedule=torch.profiler.schedule(wait=2, warmup=0, active=1, repeat=1),
+            on_trace_ready=_on_trace_ready,
             record_shapes=True,
-            profile_memory=True,
+            profile_memory=_TRACE_PROFILE_MEMORY,
             with_stack=True,
             with_modules=True,
             with_flops=True,
+            experimental_config=_experimental_config(),
         )
-        try:
-            options["experimental_config"] = torch._C._profiler._ExperimentalConfig(verbose=True)
-        except Exception:
-            pass
-        try:
-            return torch.profiler.profile(**options)
-        except TypeError:
-            for key in ("with_flops", "with_modules", "experimental_config"):
-                options.pop(key, None)
-            return torch.profiler.profile(**options)
+        prof = profiler.__enter__()
+        _state["cm"], _state["prof"] = profiler, prof
+        return prof
 
-    def _step(self, *args, **kwargs):
-        calls = _state["calls"]
-        if calls == 2 and _state["prof"] is None:
-            torch.cuda.synchronize()
-            prof = _start_profiler()
-            prof.start()
-            _state["prof"] = prof
-        result = _orig_step(self, *args, **kwargs)
-        if _state["prof"] is not None and calls == 2:
-            torch.cuda.synchronize()
-            prof = _state["prof"]
-            prof.stop()
-            os.makedirs(_TRACE_OUT, exist_ok=True)
-            prof.export_chrome_trace(
-                os.path.join(_TRACE_OUT, "openwam_trace_r%s.json" % _TRACE_RANK)
-            )
-            with open(
-                os.path.join(_TRACE_OUT, "openwam_trace_key_averages_r%s.txt" % _TRACE_RANK), "w"
-            ) as handle:
-                handle.write(
-                    prof.key_averages(group_by_input_shape=True).table(
-                        sort_by="self_device_time_total", row_limit=200
-                    )
-                )
-        _state["calls"] = calls + 1
-        return result
+    if _TRACE_SCOPE == "step":
+        # 窗口 = runner 的 cpu_step（取数 + H2D + 前向 + 反向 + 更新），
+        # 与 cuda_steps 的计时口径一致；每步末尾 profiler.step() 推进 schedule。
+        _orig_enter, _orig_exit = Phase.__enter__, Phase.__exit__
 
-    deepspeed.DeepSpeedEngine.step = _step
+        def _enter(self):
+            if (_state["cm"] is None
+                    and getattr(self, "phase", None) == "cpu_step"
+                    and getattr(self, "step", None) == 0):
+                torch.cuda.synchronize()
+                _start()
+            result = _orig_enter(self)
+            if _state["cm"] is not None:
+                try:
+                    rf = torch.profiler.record_function(getattr(self, "phase", "phase"))
+                    rf.__enter__()
+                    self._trace_rf = rf
+                except Exception:
+                    pass
+            return result
+
+        def _exit(self, *exc):
+            rf = getattr(self, "_trace_rf", None)
+            if rf is not None:
+                try:
+                    rf.__exit__(None, None, None)
+                except Exception:
+                    pass
+                try:
+                    del self._trace_rf
+                except Exception:
+                    pass
+            if _state["cm"] is not None and getattr(self, "phase", None) == "cpu_step":
+                _state["prof"].step()
+            return _orig_exit(self, *exc)
+
+        Phase.__enter__, Phase.__exit__ = _enter, _exit
+    else:
+        # 对比口径：只包 DeepSpeedEngine.step（更新尾段），API 与示例一致。
+        import deepspeed
+
+        _orig_step = deepspeed.DeepSpeedEngine.step
+
+        def _step(self, *args, **kwargs):
+            if _state["cm"] is None and getattr(self, "global_steps", 0) == 0:
+                torch.cuda.synchronize()
+                _start()
+            result = _orig_step(self, *args, **kwargs)
+            if _state["cm"] is not None:
+                _state["prof"].step()
+            return result
+
+        deepspeed.DeepSpeedEngine.step = _step
 """
 
 
-def build_plan(stage, warmup, measured):
+def build_plan(stage, warmup, measured, nodes=2):
     engine = repro.REFERENCE["openwam"][str(stage)]["engine"]
-    spec = RunSpec("openwam", "train", 2, 8, 4, 1234, warmup, measured, engine=engine)
+    spec = RunSpec("openwam", "train", nodes, 8, 4, 1234, warmup, measured, engine=engine)
     pool = json.loads((ROOT / "cases" / "openwam" / "replay_pool.json").read_text().replace("@ROOT@", str(ROOT)))
     plan = make_plan(spec, pool)
     validate_plan(plan, spec)
@@ -118,13 +216,17 @@ def main(argv=None):
     parser.add_argument("--gid-index", type=int, default=3)
     parser.add_argument("--port", type=int, default=29670)
     parser.add_argument("--nodes", type=int, default=2)
-    parser.add_argument("--warmup", type=int, default=3, help="预热步数；第 3 步被采样，默认 3 保证它在预热窗口内")
+    parser.add_argument("--warmup", type=int, default=2, help="预热步数，默认 2（与复现包一致，共 6 步）")
     parser.add_argument("--measured", type=int, default=4)
+    parser.add_argument("--profile-memory", action=argparse.BooleanOptionalAction, default=False,
+                        help="采集显存分配/释放事件；默认关（trace 更小，耗时数据不受影响）")
+    parser.add_argument("--scope", choices=("step", "update"), default="step",
+                        help="step=整个迭代（默认，含取数）；update=只包 DeepSpeedEngine.step")
     parser.add_argument("--gpu-ids", type=Path, default=None)
     parser.add_argument("--output", type=Path, required=True, help="本次运行的输出目录，必须不存在")
     args = parser.parse_args(argv)
 
-    spec, plan = build_plan(args.stage, args.warmup, args.measured)
+    spec, plan = build_plan(args.stage, args.warmup, args.measured, args.nodes)
     repro.check_inputs("openwam", plan)
 
     out = args.output.resolve()
@@ -160,6 +262,7 @@ def main(argv=None):
         MATCHED_STEPS=str(args.warmup + args.measured),
         NEW_MODEL_SHORT_VALIDATION="1", PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
         ZERO_REPRO_GPU_IDENTITIES=str(identities), ZERO_REPRO_PROFILE="0",
+        TRACE_SCOPE=args.scope, TRACE_PROFILE_MEMORY=str(int(args.profile_memory)),
         MCCL_SOCKET_IFNAME=args.interface, GLOO_SOCKET_IFNAME=args.interface, MCCL_IB_DISABLE="0",
         MCCL_IB_HCA=args.hca, MCCL_IB_GID_INDEX=str(args.gid_index), MCCL_NET_SHARED_BUFFERS="0",
         MCCL_CROSS_NIC="1", MCCL_DEBUG="INFO", MCCL_DEBUG_FILE=str(out / "comm.%h.%p.log"),
