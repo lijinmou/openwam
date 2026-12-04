@@ -2,7 +2,9 @@
 双机 16 卡 OpenWAM 训练 + 单步 torch.profiler trace。
 
 与复现包的区别：
-  - 默认 2 个预热步 + 4 个计时步（共 6 次优化器更新）；
+  - 默认 4 个预热步 + 4 个计时步（共 8 次优化器更新）：第 3 步采样，
+    profiler 周期结束时的收尾停顿（实测约 60 s）落在第 4 步（预热），
+    因此 4 个计时步仍是干净步时；
   - 采样窗口是 runner 的 `Phase("cpu_step")`（取数 + H2D + 前向 + 反向 + 更新），
     与 cuda_steps_r*.json 的计时口径一致，因此 trace 跨度可与步时直接对比；
   - 写法对齐 profile_train.py 示例：torch.profiler.schedule(wait=2, warmup=0,
@@ -51,6 +53,9 @@ _TRACE_RANK = os.environ.get("RANK")
 _TRACE_OUT = os.environ.get("TRACE_OUT")
 _TRACE_SCOPE = os.environ.get("TRACE_SCOPE", "step")
 _TRACE_PROFILE_MEMORY = os.environ.get("TRACE_PROFILE_MEMORY", "0") == "1"
+_TRACE_WITH_MODULES = os.environ.get("TRACE_WITH_MODULES", "0") == "1"
+_TRACE_WITH_FLOPS = os.environ.get("TRACE_WITH_FLOPS", "0") == "1"
+_TRACE_WINDOW = os.environ.get("TRACE_WINDOW", "step")
 
 if _TRACE_RANK == "0" and _TRACE_OUT:
     # 按 torch_musa 优化文档与 profile_train.py 示例：torch_musa 必须早于 torch.profiler。
@@ -133,8 +138,8 @@ if _TRACE_RANK == "0" and _TRACE_OUT:
             record_shapes=True,
             profile_memory=_TRACE_PROFILE_MEMORY,
             with_stack=True,
-            with_modules=True,
-            with_flops=True,
+            with_modules=_TRACE_WITH_MODULES,
+            with_flops=_TRACE_WITH_FLOPS,
             experimental_config=_experimental_config(),
         )
         prof = profiler.__enter__()
@@ -142,17 +147,35 @@ if _TRACE_RANK == "0" and _TRACE_OUT:
         return prof
 
     if _TRACE_SCOPE == "step":
-        # 窗口 = runner 的 cpu_step（取数 + H2D + 前向 + 反向 + 更新），
+        # window=step：窗口 = runner 的 cpu_step（取数 + H2D + 前向 + 反向 + 更新），
         # 与 cuda_steps 的计时口径一致；每步末尾 profiler.step() 推进 schedule。
+        # window=compute：窗口 = cpu_forward 进入 → cpu_step 退出（前向+反向+更新），
+        # 不含取数，stack 事件少，对步时的扰动最小。
         _orig_enter, _orig_exit = Phase.__enter__, Phase.__exit__
 
         def _enter(self):
-            if (_state["cm"] is None
+            if (_state["cm"] is None and _TRACE_WINDOW == "step"
                     and getattr(self, "phase", None) == "cpu_step"
                     and getattr(self, "step", None) == 0):
                 torch.cuda.synchronize()
                 _start()
             result = _orig_enter(self)
+            if (_state["cm"] is None and _TRACE_WINDOW == "compute"
+                    and getattr(self, "phase", None) == "cpu_forward"
+                    and getattr(self, "step", None) == 2):
+                torch.cuda.synchronize()
+                profiler = torch.profiler.profile(
+                    activities=_activities(),
+                    on_trace_ready=None,
+                    record_shapes=True,
+                    profile_memory=_TRACE_PROFILE_MEMORY,
+                    with_stack=True,
+                    with_modules=_TRACE_WITH_MODULES,
+                    with_flops=_TRACE_WITH_FLOPS,
+                    experimental_config=_experimental_config(),
+                )
+                prof = profiler.__enter__()
+                _state["cm"], _state["prof"] = profiler, prof
             if _state["cm"] is not None:
                 try:
                     rf = torch.profiler.record_function(getattr(self, "phase", "phase"))
@@ -173,7 +196,17 @@ if _TRACE_RANK == "0" and _TRACE_OUT:
                     del self._trace_rf
                 except Exception:
                     pass
-            if _state["cm"] is not None and getattr(self, "phase", None) == "cpu_step":
+            if (_state["cm"] is not None and _TRACE_WINDOW == "compute"
+                    and getattr(self, "phase", None) == "cpu_step"
+                    and getattr(self, "step", None) == 2
+                    and _state.get("stopped") is None):
+                torch.cuda.synchronize()
+                _state["prof"].stop()
+                _state["stopped"] = _state["prof"]
+                _state["ready"] = True
+            if (_state["cm"] is not None and _TRACE_WINDOW == "step"
+                    and getattr(self, "phase", None) == "cpu_step"
+                    and not _state["ready"]):
                 _state["prof"].step()
             return _orig_exit(self, *exc)
 
@@ -216,8 +249,13 @@ def main(argv=None):
     parser.add_argument("--gid-index", type=int, default=3)
     parser.add_argument("--port", type=int, default=29670)
     parser.add_argument("--nodes", type=int, default=2)
-    parser.add_argument("--warmup", type=int, default=2, help="预热步数，默认 2（与复现包一致，共 6 步）")
+    parser.add_argument("--warmup", type=int, default=4,
+                        help="预热步数；默认 4，使 profiler 周期收尾落在预热窗口，不污染计时步")
     parser.add_argument("--measured", type=int, default=4)
+    parser.add_argument("--window", choices=("step", "compute"), default="step",
+                        help="step=整个迭代；compute=前向+反向+更新（不含取数，开销最小）")
+    parser.add_argument("--with-modules", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--with-flops", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--profile-memory", action=argparse.BooleanOptionalAction, default=False,
                         help="采集显存分配/释放事件；默认关（trace 更小，耗时数据不受影响）")
     parser.add_argument("--scope", choices=("step", "update"), default="step",
@@ -263,6 +301,8 @@ def main(argv=None):
         NEW_MODEL_SHORT_VALIDATION="1", PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
         ZERO_REPRO_GPU_IDENTITIES=str(identities), ZERO_REPRO_PROFILE="0",
         TRACE_SCOPE=args.scope, TRACE_PROFILE_MEMORY=str(int(args.profile_memory)),
+        TRACE_WITH_MODULES=str(int(args.with_modules)), TRACE_WITH_FLOPS=str(int(args.with_flops)),
+        TRACE_WINDOW=args.window,
         MCCL_SOCKET_IFNAME=args.interface, GLOO_SOCKET_IFNAME=args.interface, MCCL_IB_DISABLE="0",
         MCCL_IB_HCA=args.hca, MCCL_IB_GID_INDEX=str(args.gid_index), MCCL_NET_SHARED_BUFFERS="0",
         MCCL_CROSS_NIC="1", MCCL_DEBUG="INFO", MCCL_DEBUG_FILE=str(out / "comm.%h.%p.log"),
