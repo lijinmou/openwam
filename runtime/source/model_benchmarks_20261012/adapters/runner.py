@@ -333,7 +333,7 @@ def execute(args):
         startup.mark('model_initialization_complete')
         faulthandler.cancel_dump_traceback_later()
     from .perf_opt import install_perf_options
-    install_perf_options()
+    install_perf_options(model)
     active = {name: os.environ.get(name, "0") for name in
               ("OPENWAM_TEXT_EMBED_CACHE", "OPENWAM_FAST_VIDEO_PREPROCESS",
                "OPENWAM_ZERO3_PACK_PERSIST_ALLGATHER")}
