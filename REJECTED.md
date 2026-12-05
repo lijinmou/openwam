@@ -16,7 +16,7 @@
 - **E. 算子与精度**：R17 RoPE fp32 · R18 addcmul · R19 关 attention checkpoint · R20 channels_last_3d
 - **F. 切分与拷贝**：R21 VAE 切分档位 · R22 foreach 拷贝
 - **G. 早期评估**：R23 AdaLN 连续化首评（后被接受）
-- **H. 算子替换**：R24 deep_gemm / cublaslt / mate / flash_attn_3 / apex · R27 mate/muDNN 融合算子
+- **H. 算子替换**：R24 deep_gemm / cublaslt / mate / flash_attn_3 / apex · R27 mate/muDNN 融合算子 · R28 muDNN 卷积算法
 - **I. 梯度归约布局**：R25 用 all_reduce 换掉 cat · R26 放大预取桶
 
 ## A. 通信
@@ -304,6 +304,21 @@
 - **根因**：厂商融合算子是「推理 + LayerNorm 系 DiT」的设计；本模型是「训练 + RMSNorm」，
   两者都不匹配，且没有可用的反向。
 - **何时可翻案**：mate 提供 RMSNorm 版 DiT 融合算子并带 backward；或 muDNN 开放 Python 侧融合接口。
+
+### R28 muDNN 卷积算法选择（VAE conv，2026-12-05）
+
+- **想法**：VAE 的 conv3d 前向+反向占 **285 ms**（`aten::convolution_overrideable` 179 ms + `conv_512` 106 ms），
+  想换更快的卷积算法（Winograd → 3×3×3 核理论可省 30%+）。
+- **查源码**（`sh-code.mthreads.com/sw/muDNN` → `release_musa_4.3.0`）：
+  - muDNN 确实暴露四种算法：`IMPLICIT_GEMM / DIRECT / WINOGRAD_NONFUSED / GEMM`
+    （`include/mudnn/api/config/convolution_algo.md`）；
+  - 但**算法由调用方选定**，muDNN 自身不做 autotune；
+  - muDNN 的运行时环境变量只有日志与 profiling 两项（`src/utils/logging.cc`、`src/platform/device.cc`），
+    **没有任何卷积算法/autotune 开关**；
+  - torch_musa 的 Python 层只暴露 `torch.backends.mudnn.flags`（tf32），没有 conv 算法接口。
+- **根因**：算法选择在 torch_musa 的 C++ 侧写死，Python 层无法触及；要换算法必须改 torch_musa 或走
+  `mudnn*` C++ API 自己写 kernel。
+- **何时可翻案**：torch_musa 暴露 conv 算法开关，或允许本地编译带算法的扩展。
 
 ## 这些结论在什么情况下需要重看
 
