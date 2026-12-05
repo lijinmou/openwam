@@ -17,10 +17,26 @@ VAE_SPLIT = "OPENWAM_VAE_SPLIT"
 KEEP_GATHERED = "OPENWAM_ZERO3_KEEP_GATHERED"
 VAE_GRAPH = "OPENWAM_VAE_GRAPH"
 FUSED_RMSNORM = "OPENWAM_FUSED_RMSNORM"
+CONTIG_MODULATE = "OPENWAM_CONTIG_MODULATE"
+ROPE_FP32 = "OPENWAM_ROPE_FP32"
 
 
 def _on(name):
     return os.environ.get(name) == "1"
+
+
+def _find_module(suffix):
+    """Locate an openwam submodule by suffix.
+
+    The benchmark loads the model from a per-rank overlay directory, so the
+    import name is not guaranteed to be exactly ``openwam....``; match on the
+    dotted suffix instead of a hard-coded key.
+    """
+    import sys
+    for name, module in list(sys.modules.items()):
+        if module is not None and name.endswith(suffix):
+            return module
+    return None
 
 
 def _encode_module():
@@ -227,6 +243,89 @@ def install_fused_rmsnorm(model):
         print(f"OPENWAM_FUSED_RMSNORM patched {patched}", flush=True)
 
 
+def install_contig_modulate(model):
+    """Make AdaLN shift/scale contiguous before ``modulate``.
+
+    ``pre_attn_at_layer_for_compile`` builds shift/scale as ``chunk(...)`` views
+    (optionally followed by ``squeeze(2)``), so both are non-contiguous.  The
+    elementwise ``x * (1 + scale) + shift`` on the large ``[B, S, D]`` activation
+    then falls back to muDNN's non-contiguous path: the profile shows one
+    ``launch_uncontig_kernel`` of ~0.57 ms per call (~34 ms/step forward and
+    ~36 ms backward).  Copying the two small ``[B, D]`` tensors once (a few
+    microseconds) puts the big kernel back on the contiguous path; the values
+    are unchanged.
+    """
+    import sys
+    dit = _find_module("wan.models.dit")
+    if dit is None or getattr(dit, "modulate", None) is None:
+        print("OPENWAM_CONTIG_MODULATE skipped: dit module not found", flush=True)
+        return
+    if getattr(dit, "_openwam_contig_modulate", False):
+        return
+
+    original = dit.modulate
+
+    def modulate(x, shift, scale):
+        if not shift.is_contiguous():
+            shift = shift.contiguous()
+        if not scale.is_contiguous():
+            scale = scale.contiguous()
+        return original(x, shift, scale)
+
+    targets = [dit]
+    # wan_backbone imports the symbol directly, so patch its binding too.
+    backbone = _find_module("wan_backbone")
+    if backbone is not None and getattr(backbone, "modulate", None) is not None:
+        targets.append(backbone)
+    patched = []
+    for module in targets:
+        if getattr(module, "modulate", None) is not None:
+            module.modulate = modulate
+            patched.append(module.__name__)
+    dit._openwam_contig_modulate = True
+    print(f"OPENWAM_CONTIG_MODULATE patched {patched}", flush=True)
+
+
+def install_rope_fp32(model):
+    """Run the Wan RoPE rotation in fp32 instead of fp64.
+
+    ``rope_apply`` currently upcasts q/k to float64 to build a complex128 tensor
+    before multiplying by the complex RoPE twiddles.  q/k are bf16 (8 mantissa
+    bits), so the fp64 round-trip is pure memory traffic: the profile shows
+    ~73 ms/step in the fp64 complex multiply.  Doing the same rotation in fp32
+    keeps every bf16 input exact and only changes the last-bit rounding of a
+    value that is rounded to bf16 anyway.
+
+    This option is explicitly NOT bitwise neutral (unlike the other switches):
+    loss/grad_norm must be re-validated (target: within 1%).
+    """
+    import sys
+    import torch
+    from einops import rearrange
+
+    dit = _find_module("wan.models.dit")
+    if dit is None or getattr(dit, "rope_apply", None) is None:
+        print("OPENWAM_ROPE_FP32 skipped: dit module not found", flush=True)
+        return
+    if getattr(dit, "_openwam_rope_fp32", False):
+        return
+
+    def rope_apply(x, freqs, num_heads):
+        x = rearrange(x, "b s (n d) -> b s n d", n=num_heads)
+        x_out = torch.view_as_complex(
+            x.float().reshape(x.shape[0], x.shape[1], x.shape[2], -1, 2))
+        x_out = torch.view_as_real(x_out * freqs.to(torch.complex64)).flatten(2)
+        return x_out.to(x.dtype)
+
+    patched = []
+    for module in (dit, _find_module("wan_backbone")):
+        if module is not None and getattr(module, "rope_apply", None) is not None:
+            module.rope_apply = rope_apply
+            patched.append(module.__name__)
+    dit._openwam_rope_fp32 = True
+    print(f"OPENWAM_ROPE_FP32 patched {patched}", flush=True)
+
+
 def install_zero3_keep_gathered():
     """Keep the bf16 parameter partitions gathered across optimizer steps.
 
@@ -385,3 +484,7 @@ def install_perf_options(model=None):
         install_packed_persistent_allgather()
     if model is not None and _on(FUSED_RMSNORM):
         install_fused_rmsnorm(model)
+    if model is not None and _on(CONTIG_MODULATE):
+        install_contig_modulate(model)
+    if model is not None and _on(ROPE_FP32):
+        install_rope_fp32(model)
