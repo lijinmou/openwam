@@ -65,7 +65,7 @@ if _TRACE_RANK == "0" and _TRACE_OUT:
     import torch_musa  # noqa: F401
     from model_benchmarks_20261012.adapters.instrumentation import Phase
 
-    _state = {"cm": None, "prof": None, "ready": False}
+    _state = {"cm": None, "prof": None, "ready": False, "pid": os.getpid()}
 
     def _activities():
         musa = getattr(torch.profiler.ProfilerActivity, "MUSA", None)
@@ -86,38 +86,51 @@ if _TRACE_RANK == "0" and _TRACE_OUT:
             return config_cls()
 
     def _on_trace_ready(prof):
-        # 与示例的 on_trace_ready 同位置；这里只保存对象，GB 级写盘放到进程退出，
-        # 避免导出时间落进被采样步。
+        # schedule 结束的那一步会触发这里；真正写盘放到 _exit 里做，
+        # 避免在 prof.step() 内部重入 profiler 上下文。
         _state["prof"] = prof
         _state["ready"] = True
 
-    def _flush():
-        if not _state["ready"] or _state["prof"] is None:
+    def _export(reason):
+        # 在 profiler 窗口结束、进程退出之前写盘。
+        # 之前把导出放在 atexit：那时 CUDA/MUSA 分配器已经在析构（日志里能看到
+        # AllocatorConfig 警告），带 stack 的大 trace 导出会在这一步 SIGSEGV，
+        # 导致整次运行在收尾时挂掉、trace 也拿不到。现在窗口一结束就停 profiler
+        # 并导出，且先写体积小、定位热点最关键的文本产物。
+        import json as _json
+        import time as _time
+        if _state.get("exported") or not _state["ready"] or _state["prof"] is None:
             return
+        _state["exported"] = True
+        started = _time.monotonic()
+        prof = _state["prof"]
         try:
-            cm = _state["cm"]
-            if cm is not None:
-                try:
-                    cm.__exit__(None, None, None)
-                except Exception:
-                    pass
-            prof = _state["prof"]
             os.makedirs(_TRACE_OUT, exist_ok=True)
-            prof.export_chrome_trace(os.path.join(_TRACE_OUT, "openwam_trace_r0.json"))
-            for metric in ("self_device_time_total", "self_musa_time_total", "self_cpu_time_total"):
-                try:
-                    prof.export_stacks(os.path.join(_TRACE_OUT, "openwam_stacks_r0.txt"), metric)
-                    break
-                except Exception:
-                    continue
-            sort_by = "self_device_time_total"
-            for candidate in ("self_device_time_total", "self_musa_time_total", "self_cpu_time_total"):
-                try:
-                    prof.key_averages().table(sort_by=candidate, row_limit=1)
-                    sort_by = candidate
-                    break
-                except Exception:
-                    continue
+        except Exception:
+            return
+        cm = _state["cm"]
+        if cm is not None:
+            try:
+                cm.__exit__(None, None, None)
+            except Exception:
+                pass
+        stacks_ok = False
+        for metric in ("self_device_time_total", "self_musa_time_total", "self_cpu_time_total"):
+            try:
+                prof.export_stacks(os.path.join(_TRACE_OUT, "openwam_stacks_r0.txt"), metric)
+                stacks_ok = True
+                break
+            except Exception:
+                continue
+        sort_by = "self_device_time_total"
+        for candidate in ("self_device_time_total", "self_musa_time_total", "self_cpu_time_total"):
+            try:
+                prof.key_averages().table(sort_by=candidate, row_limit=1)
+                sort_by = candidate
+                break
+            except Exception:
+                continue
+        try:
             with open(os.path.join(_TRACE_OUT, "openwam_trace_key_averages_r0.txt"), "w") as handle:
                 handle.write(prof.key_averages(group_by_input_shape=True).table(
                     sort_by=sort_by, row_limit=200))
@@ -125,10 +138,37 @@ if _TRACE_RANK == "0" and _TRACE_OUT:
                 handle.write(prof.key_averages(group_by_stack_n=5).table(
                     sort_by=sort_by, row_limit=50))
         except Exception as exc:
-            with open(os.path.join(_TRACE_OUT, "trace_export_error.txt"), "w") as handle:
-                handle.write(repr(exc))
+            with open(os.path.join(_TRACE_OUT, "trace_export_error.txt"), "a") as handle:
+                handle.write("key_averages: " + repr(exc) + "\n")
+        chrome = os.environ.get("TRACE_CHROME", "1") == "1"
+        if chrome:
+            try:
+                prof.export_chrome_trace(os.path.join(_TRACE_OUT, "openwam_trace_r0.json"))
+            except Exception as exc:
+                with open(os.path.join(_TRACE_OUT, "trace_export_error.txt"), "a") as handle:
+                    handle.write("chrome_trace: " + repr(exc) + "\n")
+        try:
+            with open(os.path.join(_TRACE_OUT, "trace_export_meta.json"), "w") as handle:
+                _json.dump({"reason": reason, "seconds": round(_time.monotonic() - started, 1),
+                            "stacks": stacks_ok, "chrome_trace": chrome,
+                            "with_stack": _TRACE_WITH_STACK, "window": _TRACE_WINDOW}, handle)
+        except Exception:
+            pass
 
-    atexit.register(_flush)
+    def _atexit_guard():
+        # 兜底：正常路径已经在窗口结束时导出；如果没导出，只写一个标记，
+        # 不在解释器退出阶段碰 profiler（那正是之前 SIGSEGV 的地方）。
+        # DataLoader worker 会 fork 出带同一 atexit 的子进程，pid 不同就不写，
+        # 免得用误导性的标记覆盖真正的导出状态。
+        if _state.get("exported") or os.getpid() != _state.get("pid"):
+            return
+        try:
+            with open(os.path.join(_TRACE_OUT, "trace_export_error.txt"), "w") as handle:
+                handle.write("export never ran; profiler buffer dropped at interpreter exit\n")
+        except Exception:
+            pass
+
+    atexit.register(_atexit_guard)
 
     def _start():
         profiler = torch.profiler.profile(
@@ -206,10 +246,13 @@ if _TRACE_RANK == "0" and _TRACE_OUT:
                 _state["prof"].stop()
                 _state["stopped"] = _state["prof"]
                 _state["ready"] = True
+                _export("compute_window_done")
             if (_state["cm"] is not None and _TRACE_WINDOW == "step"
                     and getattr(self, "phase", None) == "cpu_step"
                     and not _state["ready"]):
                 _state["prof"].step()
+                if _state["ready"]:
+                    _export("schedule_done")
             return _orig_exit(self, *exc)
 
         Phase.__enter__, Phase.__exit__ = _enter, _exit
