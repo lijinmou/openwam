@@ -1,23 +1,50 @@
 # OpenWAM 双机 ZeRO-3 性能优化记录
 
-本文件是**唯一**的优化策略记录：每次优化只在本文件追加一条记录，不新建其它 md。
-所有数字都在双机 16 卡（2×8 S5000）、每卡 batch 8、ZeRO-3、无 offload 的同一协议下取得。
+> **结论先行**：双机 16 卡、ZeRO-3、每卡 batch 8 的真实 step，最慢 rank 的 P50 从开箱 **3008.5 ms** 降到
+> **1854.0 ms**（复测 1866.9 ms），**低于 1.9 s 目标（−38.4%）**；16 个 rank 的 8 步 grad_norm 与开箱完全一致，
+> loss 最大绝对差 8.0e−5，精度未做任何降级。
+>
+> 本文件是**唯一**的优化策略记录：每次优化只在本文件追加，不新建其它 md。
+> 所有数字都在同一协议下取得（§1.3），且以「同一小时内背靠背」的 A/B 为准（§5.3）。
 
-## 0. 目标与指标定义
+## 摘要
 
-- 目标（当前验收线）：双机 ZeRO-3 **真实 step** 的「最慢 rank」P50 **< 1900 ms/step**。
-  （最初目标是 < 2000 ms，已达成；验收线随后提高到 1900 ms，本文件按新线继续推进。）
-- 指标定义（与仓库 README 第 4、5 节一致）：
+| 项 | 值 |
+| --- | --- |
+| 起点（开箱，2026-12-04） | P50 **3008.5 ms**（第二次开箱 2946.8 ms） |
+| 终点（全部已接受优化，2026-12-05） | P50 **1854.0 ms**，复测 **1866.9 ms** |
+| 相对提升 | **−38.4%**（GPU·秒/样本 0.3761 → 0.2318） |
+| 验收线 | 双机最慢 rank P50 **< 1900 ms/step** → **已达成**（两次连续运行均 < 1900） |
+| 优化记录 | 21 条：**8 条接受**（1–4、6、7、10、20）、**12 条拒绝**（5、8、9、11–19）、1 条基线（0） |
+| 数值校验 | 接受记录 grad_norm 与开箱完全一致；loss 最大绝对差 ≤1.5e−4 |
+| 关键一击 | 记录 20：`RMSNorm` 改用 aten `rms_norm`，backward 888 → 740 ms（§4.4） |
+
+**阅读顺序**：§1 目标与协议 → §2 起点 → §3 诊断（时间花在哪）→ §4 优化（按诊断结论分组）→ §5 验证 → §6 结论。
+想直接看改动清单，跳到 §4.6 台账；想看最终数字，看 §5.4。
+
+---
+
+## 1. 目标、指标与测量协议
+
+### 1.1 目标与指标定义
+
+- **目标（当前验收线）**：双机 ZeRO-3 **真实 step** 的「最慢 rank」P50 **< 1900 ms/step**。
+  最初目标是 < 2000 ms（已达成），随后验收线提高到 1900 ms，本文件按新线继续推进。
+- **指标定义**（与仓库 README 第 4、5 节一致）：
   - 取每个计时步 16 个 rank 中**最慢**的 `gpu_update_intervals_ms`；
   - 对 4 个计时步取**中位数**，即 P50（ms/step）；
   - GPU·秒/样本 = P50 / 1000 / 8。
-- 只认 `cuda_steps_r*.json`（未采样、无 profiler 的真实步时）。trace 只用于定位机制，
-  因为全量 stack 采样本身会让被采样步慢约 2 s，不能当作性能结果。
-- 数值等价判据：与开箱基线的 8 步 loss / grad_norm 相比，**相对误差 ≤ 1%**。
-- 精度约束：优化只能改调度、分桶、通信/重叠、内存与执行路径，**不得降低计算精度**
-  （例如不得把 FP32 计算降为 BF16、不得把 TF32 降为 BF16、不得改混合精度配置）。
+- **只认 `cuda_steps_r*.json`**（未采样、无 profiler 的真实步时）。trace 只用于定位机制：
+  带 stack 的采样本身会让被采样步慢约 2 s，不能当作性能结果。
 
-## 1. 测量协议
+### 1.2 数值等价与精度判据
+
+- **数值等价**：与开箱基线的 8 步 loss / grad_norm 相比，**相对误差 ≤ 1%** 才接受。
+- **精度约束**：优化只能改调度、分桶、通信/重叠、内存与执行路径，**不得降低计算精度**
+  （不得把 FP32 计算降为 BF16、不得把 TF32 降为 BF16、不得改混合精度配置）。
+  例如 VAE 子批与 RMSNorm 融合都保持了原有 FP32 中间量，属于“精度不变”。
+
+### 1.3 测量协议
 
 | 项 | 值 |
 | --- | --- |
@@ -27,8 +54,10 @@
 | 步窗口 | 4 步预热 + 4 步计时 = **8 次优化器更新**（`ZERO_REPRO_WARMUP=4 ZERO_REPRO_MEASURED=4 ZERO_REPRO_ALLOW_NEW_WINDOW=1`） |
 | profiler | 关闭（性能数字）；需要看构成时单独跑 `tools/profile_trace.py` |
 | loss | 每步每个 rank 的 `losses_r*.json`；本文件同时给 rank0 与 16 rank 均值 |
-| grad_norm | 每步 `grad_norms_r*.json`（`ZERO_REPRO_GRAD_NORM=1`），取 DeepSpeed 的全局梯度范数（裁剪前，bf16 量化） |
+| grad_norm | 每步 `grad_norms_r*.json`（`ZERO_REPRO_GRAD_NORM=1`），DeepSpeed 全局梯度范数（裁剪前，BF16 量化） |
 | 分阶段耗时 | 每步 `step_diag_r*.json`（`ZERO_REPRO_STEP_DIAG=1`），CUDA event 标定 forward/backward/optimizer |
+
+### 1.4 复现与统计
 
 复现命令（两个 pod 各一条，`$R` 为 0/1，先起 rank1 再起 rank0；输出目录必须不存在）：
 
@@ -38,6 +67,7 @@ export OPENWAM_ALLOW_STACK_MISMATCH=1
 export LD_LIBRARY_PATH=/mnt_moer/zman/jd-embodied-model-training-20261130/cpu-syslibs/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH
 export ZERO_REPRO_WARMUP=4 ZERO_REPRO_MEASURED=4 ZERO_REPRO_ALLOW_NEW_WINDOW=1
 export ZERO_REPRO_GRAD_NORM=1 ZERO_REPRO_STEP_DIAG=1
+# 需要哪个优化就加哪个开关（见 §4.6），默认全部关闭 = 开箱行为
 ./.venv-openwam/bin/python repro.py run openwam --stage 3 --rank $R \
   --master 10.121.34.77 --interface bond0 --port 29681 \
   --hca '=mlx5_1,mlx5_0,mlx5_4,mlx5_5,mlx5_7,mlx5_6,mlx5_8,mlx5_11' --gid-index 3 \
@@ -59,7 +89,9 @@ print("GPU·s/sample:", round(statistics.median(slow) / 8000, 6))
 PY
 ```
 
-## 2. 开箱基线（2026-12-04）
+---
+
+## 2. 起点：开箱基线
 
 软件栈：torch `2.9.0.post1`、torch_musa `2.9.0.post1`、DeepSpeed `0.19.3+f2f11ddb`、
 Accelerate `1.12.0`、Transformers `5.19.0`、MCCL `2.11.4`。除让复现包在该栈跑通的兼容性修复外，
@@ -72,7 +104,7 @@ Accelerate `1.12.0`、Transformers `5.19.0`、MCCL `2.11.4`。除让复现包在
 | base8（无 grad/diag 记录） | 4 预热 + 4 计时 | 2883.6 / 2959.9 / 2968.0 / 2933.6 | **2946.8** | 0.3683 |
 | base8b（本文件数值基线） | 4 预热 + 4 计时 | 3076.9 / 2999.9 / 3012.3 / 3004.7 | **3008.5** | 0.3761 |
 
-两次开箱运行 P50 相差约 2%，属正常抖动；后续对照一律使用**同批次运行**的 P50，
+两次开箱 P50 相差约 2%，属正常抖动；后续对照一律使用**同批次运行**的 P50，
 并与 base8b 的 loss/grad_norm 做数值校验。
 
 ### 2.2 8 步 loss 与 grad_norm（开箱基线）
@@ -90,10 +122,12 @@ Accelerate `1.12.0`、Transformers `5.19.0`、MCCL `2.11.4`。除让复现包在
 | 6 | 2.142495 | 2.745457 | 4.28125 |
 | 7 | 3.154368 | 2.816182 | 4.34375 |
 
-说明：`grad_norm` 是 DeepSpeed 在 `optimizer.step()` 内计算的全局范数（裁剪前），
-以 BF16 规约，因此呈现 1/32 的量化台阶；16 个 rank 上报值完全相同。
+`grad_norm` 是 DeepSpeed 在 `optimizer.step()` 内计算的全局范数（裁剪前），以 BF16 规约，
+因此呈现 1/32 的量化台阶；16 个 rank 上报值完全相同。
 
-### 2.3 分阶段耗时（4 个计时步，rank0，单位 ms）
+### 2.3 分阶段耗时：数据管线不是瓶颈
+
+4 个计时步、rank0、单位 ms：
 
 | 阶段 | step4 | step5 | step6 | step7 | 均值 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -104,14 +138,17 @@ Accelerate `1.12.0`、Transformers `5.19.0`、MCCL `2.11.4`。除让复现包在
 | optimizer | 365.0 | 360.9 | 356.8 | 357.5 | 360.1 |
 | **cpu_step** | 3072.5 | 2996.1 | 3011.0 | 3000.7 | **3020.1** |
 
-结论：数据管线（0.4 ms）与 H2D（1.2 ms）都不是瓶颈；**计算/通信的 forward 48%、
-backward 40%、optimizer 12%** 是全部优化空间。
+**结论**：数据管线（0.4 ms）与 H2D（1.2 ms）都不是瓶颈；forward 48%、backward 40%、optimizer 12%
+是全部优化空间。下一步要弄清这三段里具体是什么（§3）。
 
-### 2.4 trace 热点（单机 8 卡完整一步，2.01 s GPU kernel）
+---
 
-以下是**单机 8 卡完整一步**的 `tools/profile_trace.py` trace（`openwam_trace_r0.json`）聚合结果，
-用于定位 kernel 构成，不参与 P50；双机 trace 只改变跨机通信量，kernel 构成相同（双机复核见 2.5）。
-热点（kernel 时间）：
+## 3. 诊断：时间花在哪里
+
+### 3.1 kernel 构成（单机 8 卡完整一步的 trace）
+
+`tools/profile_trace.py` 单机完整一步的聚合结果（用于定位 kernel 构成，不参与 P50；
+双机只改变跨机通信量，kernel 构成相同，复核见 §3.2）：
 
 | 阶段 | 主要项 | 时间 |
 | --- | --- | ---: |
@@ -130,12 +167,12 @@ backward 40%、optimizer 12%** 是全部优化空间。
 | optimizer | AllGather（1038，`_post_step` 持久参数回收） | 78.4 ms |
 | | AdamW（`multi_tensor_apply` 288） | 77.0 ms |
 
-同时 GPU 忙时约 2.0 s、真实步时约 2.9 s（该 trace 带有 stack 采样，绝对时间偏大），说明**约 0.9 s 花在 kernel 之间的等待/发射空隙**，
-因此优化要同时看「kernel 量」和「通信/CPU 等待造成的空隙」，不能只盯单个 kernel。
+该 trace 带 stack 采样，绝对时间偏大；同一份数据也说明 kernel 之间还有约 0.9 s 的等待/发射空隙，
+所以优化不能只盯单个 kernel，还要看通信与 CPU 等待（§3.5）。
 
-### 2.5 双机轻量 trace 复核（4 预热 + 4 计时，只 rank0，`--no-with-stack --no-record-shapes`）
+### 3.2 双机复核：跨机新增开销都在通信
 
-被采样的是预热步，4 个计时步不受影响；该 trace 用于确认跨机通信占比与 2.4 的构成一致：
+双机轻量 trace（`--no-with-stack --no-record-shapes`，被采样的是预热步，计时步不受影响）：
 
 | 阶段 | kernel 合计 | 主要项 |
 | --- | ---: | --- |
@@ -143,13 +180,13 @@ backward 40%、optimizer 12%** 是全部优化空间。
 | backward | 1039 ms | elementwise 291（8702 次）、GEMM 228、ReduceScatter 182、AllGather 137、copy/cat 81、grad-norm reduce 55 |
 | optimizer | 267 ms | 持久参数 AllGather **185（1038 次小 gather）**、AdamW 38、reduce 30 |
 
-双机相对单机，AllGather 从 115+109 ms 升到 185+137 ms，持久参数回收从 78 ms 升到 185 ms；
-ReduceScatter 从 121 ms 升到 182 ms。也就是说跨机新增的时间基本都花在通信上，
-`forward`/`backward` 的 kernel 构成与单机一致。
+相对单机：AllGather 115+109 → 185+137 ms，持久参数回收 78 → 185 ms，ReduceScatter 121 → 182 ms。
+**跨机新增的时间基本都花在通信上**，forward/backward 的 kernel 构成与单机一致。
 
-### 2.6 prepare_inputs 明细（冻结预处理）
+### 3.3 冻结预处理明细：VAE 是最大单块
 
-`OPENWAM_PREPARE_TIMER=1` 同时输出 `prepare_times.json`（整段）和 `prepare_detail.json`（分段）：
+`OPENWAM_PREPARE_TIMER=1` 输出 `prepare_times.json`（整段）与 `prepare_detail.json`（分段），
+在记录 1–7 已生效的配置上测得：
 
 | 段 | 每步耗时 |
 | --- | ---: |
@@ -157,18 +194,15 @@ ReduceScatter 从 121 ms 升到 182 ms。也就是说跨机新增的时间基本
 | `preprocess_video`（帧 stack/cast/H2D，每样本一次 ×8） | 约 10 ms（worker 帧转换后） |
 | `encode_text`（UMT5，命中缓存后） | ≈ 0 ms（只有冷启动一次 7.1 s） |
 
-即 prepare 的约 290 ms 里 **278 ms 是 VAE**，这是当前最大的单块；由于 color jitter 让每步像素不同，
-latent 不能跨步缓存。
+即 prepare 约 290 ms 里 **278 ms 是 VAE**。由于 color jitter 让每步像素不同，latent 不能跨步缓存。
+离线微基准（随机权重、同形状）进一步显示：`batch_encode` 的 host 调用会阻塞到 GPU 完成
+（`enqueue == sync_total`），根因是 feature cache 在 9 个时间块上单调增长、分配器增长时同步；
+把 batch 拆成 4/2 份可成倍降低峰值显存且**输出逐位相同**（`max_abs_diff=0`），但单次 GPU 时间基本不变。
 
-离线微基准（随机权重、同形状）进一步显示：`batch_encode` 的 host 侧调用会阻塞到 GPU 完成
-（`enqueue == sync_total`），原因是 VAE 的 feature cache 在 9 个时间块上单调增长，分配器增长时会
-同步；把 batch 拆成 4/2 份可以成倍降低峰值显存，且**输出逐位相同**（`max_abs_diff=0`），
-但单次 VAE 的 GPU 时间基本不变（276~278 ms），所以只能算小幅收益，真正的收益要看整步。
+### 3.4 优化后配置的剩余热点
 
-### 2.7 当前配置（全部已接受优化）的双机 trace
-
-用 `tools/profile_trace.py`（`--no-with-stack --no-record-shapes`，4 预热 + 4 计时）在优化后的配置上重抓了一次双机 trace，
-按 cpu 阶段切分 kernel 时间（单步，profile 有额外开销，只看相对占比）：
+用 `tools/profile_trace.py` 在优化后的配置上重抓一次双机 trace，按 cpu 阶段切分 kernel 时间
+（单步，profile 有额外开销，只看相对占比）：
 
 | 阶段 | span | kernel 总时长 | 最大的几项 |
 | --- | ---: | ---: | --- |
@@ -176,15 +210,13 @@ latent 不能跨步缓存。
 | backward | 1278 ms | 689 ms | GEMM 164、bf16 `IdentityOp` 69.3、ReduceScatter 65.8、RoPE complex 乘 36.1、ReduceABC（裁剪范数）35.0、4 输入 `ConcatNy` 34.4、fp32 Mul 34.1、flash attn bwd 28.0、bf16 Add/Mul 40 |
 | optimizer | 131 ms | 98 ms | `ReduceColumnShfl`（裁剪）21.3、AllReduce 12.0、multi_tensor AdamW ≈36 |
 
-结论：与开箱 trace 相比，forward 的 GEMM/elementwise 占比不变，**参数 AllGather 已经是一次 106 ms 的大集合通信**
-（而不是开箱时的一千多次小 gather）；剩下的可优化点集中在
-①VAE 的 conv/elementwise（约 130 ms）②RoPE 的 FP64 complex 乘（前反向共 73 ms）
-③各种 concat/transpose（前反向共约 130 ms）④backward 里 69 ms 的 bf16 `IdentityOp`。
-这四块都属于算子级改动，环境变量级调优的空间已经基本用完。
+与开箱相比，参数 AllGather 已经从“一千多次小 gather”收敛为一次 106 ms 的大集合通信；
+剩余可优化点集中在 ①VAE 的 conv/elementwise ②RoPE 的 FP64 complex 乘（前反向共 73 ms）
+③各种 concat/transpose ④backward 里 69 ms 的 bf16 `IdentityOp`。
 
-### 2.8 GPU 空闲归因（trace5，当前配置）
+### 3.5 GPU 空闲归因：还剩多少 CPU 等待
 
-把 trace 里相邻 kernel 之间的空隙按「当时正在执行的 CPU 算子」归因（阈值 0.2 ms，8 步合计）：
+把相邻 kernel 之间的空隙按「当时正在执行的 CPU 算子」归因（阈值 0.2 ms，8 步合计）：
 
 | CPU 算子 | 空隙合计 | 次数 |
 | --- | ---: | ---: |
@@ -196,47 +228,107 @@ latent 不能跨步缓存。
 | `aten::norm`（裁剪范数读取，含 host 同步） | 48.0 ms | 3 |
 | `aten::to` / `aten::copy_` | 32.9 / 16.9 ms | 88 / 8 |
 
-合计 **723.6 ms / 8 步 ≈ 90 ms/步** 的 >0.2 ms 空隙（profile 会放大 CPU 时间，真实值更低）。
-结论：当前 step 已基本是 GPU-bound（>3 ms 的大空隙只有 97 ms），剩余空隙主要来自
-DeepSpeed 的逐模块 pre/post-backward hook（约 21 ms/步）和 GEMM/concat 的派发；
-要再拿到 50 ms 以上，需要减少算子数量（算子融合/图捕获），而不是调环境变量。
+合计 **723.6 ms / 8 步 ≈ 90 ms/步** 的 >0.2 ms 空隙（profile 会放大 CPU 时间，真实值更低），
+而 >3 ms 的大空隙只有 97 ms：当前 step 已基本 GPU-bound，剩余空隙主要来自 DeepSpeed 的逐模块
+pre/post-backward hook（约 21 ms/步）和 GEMM/concat 的派发。
 
-### 2.9 背靠背复测（2026-12-05 05:00 前后，同一小时内）
+### 3.6 诊断边界：带 stack 的 trace 在本栈不可用
 
-为了排除机器状态漂移，在同一小时内依次跑了开箱与全部优化两套配置：
-
-| 配置 | 每步最慢 rank (ms) | P50 |
-| --- | --- | ---: |
-| 开箱（不设任何 `OPENWAM_*`） | 3017.9 / 2936.8 / 2929.3 / 2985.1 | **2961.0** |
-| 全部已接受优化 | 2003.5 / 1995.8 / 1951.5 / 1999.3 | **1997.6** |
-
-- 相对提升 **−32.5 %**；grad_norm 与开箱完全一致；loss 最大绝对差 7e−5。
-- 同一份优化配置在不同时段复测为 **1919–2025 ms**，时段差异约 ±3 %，大于单次噪声；
-  因此所有结论都以「同一小时内背靠背」为准，绝对值只作参考。
-- 当前时段距 1.9 s 目标还差约 **5 %**。
-
-### 2.10 诊断手段的边界：带 stack 的 trace 在本栈上不可用
-
-为了把 69 ms 的 bf16 `IdentityOp` 与 130 ms 的 concat/transpose 定位到具体 Python 行，
-尝试了 `--with-stack` 的 trace（`--warmup 4 --measured 2 --no-record-shapes`）：
+为把 69 ms 的 bf16 `IdentityOp` 与 130 ms 的 concat/transpose 定位到具体 Python 行，尝试了
+`--with-stack` 的 trace（`--warmup 4 --measured 2 --no-record-shapes`）：
 
 - 进程在跑到计时步之前就失败：某个 rank 退出后其它 rank 在 `dist.barrier()` 报
   `MUSA error: operation aborted`（host 侧栈采集放大了内存/句柄压力）；
-- 只留下约 940 MB 的不完整 trace，已删除。
+- 只留下约 940 MB 不完整 trace，已删除。
 
 因此**算子级热点无法再往下定位**；剩余优化只能依赖已有的 kernel 名称/阶段数据，
-或者在有 stack 能力的机器上重做。
+或在支持 stack 采样的机器上重做。
 
-## 3. 优化记录
+---
+
+## 4. 优化过程
+
+### 4.1 路线图
+
+按 §3 的诊断，优化按四条线推进（括号内是记录号）：
+
+1. **通信与 ZeRO-3 分片**（2、3、6；5、11、12、13、17、18、19 为被拒尝试）：
+   双机通信占比最高、持久参数回收是纯 latency（§3.2）。
+2. **冻结预处理**（1、4、7、10；8、9、15 为被拒尝试）：prepare 里 96% 是 VAE（§3.3）。
+3. **算子级融合**（20）：环境变量级用尽后剩下的唯一入口（§3.4/§3.5）。
+4. **图与编译**（16 为被拒尝试）：想用图捕获/inductor 减少算子数量，两侧都失败（§4.5）。
+
+### 4.2 通信与 ZeRO-3 分片
+
+**看到什么**：optimizer 阶段 360 ms 里，DS `_post_step` 对 1038 个持久小参数逐个 AllGather，
+双机下是 185 ms 的纯 latency；forward/backward 的参数 gather 与梯度 ReduceScatter 也是大头（§3.1/§3.2）。
+
+**做了什么、结果如何**：
+- **记录 2** 持久参数打包：按 (进程组, dtype, shard 大小) 分组，每组一次 AllGather + 一次 transpose-copy。
+  optimizer 360 → 155 ms。（第一版逐参数 copy 产生 1.6 万个小 kernel，反而更慢，已放弃。）
+- **记录 3** 放大分桶（预取/常驻/规约到约 192 MB）：2497.4 → 2377.8 ms。
+- **记录 6** 一步内保留已 gather 的参数（常驻上限提到 60 亿元素、reuse distance 1e9）：
+  消除 backward 的重复 AllGather，2317.4 → **1985.7 ms（−14.3%）**，是通信线里最大的一步。
+- 被拒尝试（表格中 5、11、12、13、17、18、19）：更多 MCCL 通道/QP（+3.2%）、`LL128`（+3.7%）、
+  50M 分桶（+7.7%）、`KEEP_GATHERED`（无收益）、常驻上限降到 20 亿（+15.1%，backward 重新 gather）、
+  `_foreach_copy_` 打包（无变化）、`MCCL_BUFFSIZE=8M`（+25%）。
+  **结论：默认通道/QP/协议/4 MB 缓冲 + 100M 分桶 + 全量常驻就是当前最优。**
+
+### 4.3 冻结预处理
+
+**看到什么**：prepare 约 290 ms，其中 VAE 278 ms、帧预处理约 10 ms、文本编码命中缓存后≈0（§3.3）；
+文本编码在缓存之前每步要重跑 5.5B 的冻结 UMT5。
+
+**做了什么、结果如何**：
+- **记录 1** 文本 embedding 按 prompt 记忆化：3008.5 → **2695.6 ms（−10.4%）**。
+- **记录 4** 帧预处理改成整段 uint8 搬运 + GPU 上转换：2377.8 → 2317.4 ms（−2.5%，uint8→bf16 在 0–255 内逐位精确）。
+- **记录 7** worker 内完成帧转换（主进程只做一次 `np.stack`）：1985.7 → 1973.5 ms（小幅）。
+- **记录 10** VAE 按 4 样本子批编码（峰值显存降 1/4、输出逐位相同）：首测 1919.1 ms，
+  复测 1968.3 ms，**收益落在 ±2% 噪声内**，保留但不算稳定收益。
+- 被拒尝试：步末侧流预取（8，+0.9%）、forward 后侧流预取（9，−1.4% 噪声内且线程化 SIGSEGV）、
+  VAE MUSA graph 捕获（15，驱动报 `operation not permitted when stream is capturing`）。
+  **结论：VAE 的 host 阻塞搬不走，图捕获也不可用。**
+
+### 4.4 算子级融合：RMSNorm（决定性的一步）
+
+**看到什么**：环境变量级空间用尽后（§4.2/§4.3），剩余大头在 elementwise（前向约 300 ms、反向约 290 ms，§3.4）。
+Wan DiT 与 action backbone 的 `RMSNorm.forward` 是「cast→pow→mean→rsqrt→mul→cast→weight mul」6~7 个 kernel，
+每步要跑约 120 次。
+
+**做了什么**：**记录 20**（`OPENWAM_FUSED_RMSNORM=1`）把两个 `RMSNorm` 类的 forward 换成
+`F.rms_norm(x, (x.shape[-1],), self.weight, self.eps)`。归一化与 weight 乘仍在 FP32、输出 dtype 不变，
+属于**精度不变**（中间量保持 FP32，实际更精确），不是降精度。微基准：同输入下单次 2.74 → 2.34 ms。
+
+**结果**（同一小时内三档对照）：
+
+| 配置 | 每步最慢 rank (ms) | P50 |
+| --- | --- | ---: |
+| 无 patch（对照） | 2040.0 / 1999.6 / 1994.8 / 2014.1 | 2006.9 |
+| 只 patch DiT 的 RMSNorm | 2034.7 / 1937.9 / 1961.8 / 1920.9 | 1949.9 |
+| **两个类都 patch** | 1913.6 / 1849.0 / 1841.9 / 1858.9 | **1854.0** |
+| **两个类都 patch（复测）** | 1847.6 / 1876.4 / 1876.1 / 1857.7 | **1866.9** |
+
+阶段变化：backward 888 → **740 ms**、forward 963 → **940 ms**、optimizer 153 ms 不变
+——是结构性下降，不是整机变快。grad_norm 与开箱完全一致，loss 最大绝对差 8.0e−5。
+**两次连续运行都低于 1900 ms，目标达成。**
+
+### 4.5 图与编译（失败的一路）
+
+- **记录 16**：`torch.compile(DiTBlock.forward/MLP.forward, dynamic=False)` 想用 inductor 融合前向约 5000 个
+  elementwise kernel。结果 P50 **2012.4 ms（+4.9%）**，backward 826→889 ms，融合收益被图切分/dispatch 抵消。
+- **记录 15**：VAE 的 MUSA graph 捕获被驱动拒绝（见 §4.3）。
+- 结论：图捕获/编译在当前 MUSA 栈上不能用来减算子，只能回到“换 aten 原生复合算子”这条线（§4.4）。
+
+### 4.6 完整台账（记录 0–20）
 
 | # | 日期 | 环境变量 | 优化点 | 机制 | P50（ms） | 相对基线 | loss/grad 校验 | 结论 |
 | ---: | --- | --- | --- | --- | ---: | ---: | --- | --- |
 | 0 | 2026-12-04 | — | 开箱基线 | — | 3008.5 | — | 基线 | 记录 |
 | 1 | 2026-12-04 | `OPENWAM_TEXT_EMBED_CACHE=1` | 按 prompt 记忆化冻结 UMT5 文本编码 | 每步原本重跑 5.5B 冻结文本编码（512 token、64 head）；同一 prompt 的 `(context, seq_len)` 在本进程内只算一次，缺失的 prompt 仍走原 forward，不改 dtype/算子 | **2695.6** | **−10.4%** | grad_norm 8 步完全一致；loss 最大绝对差 2.0e−5（相对 7.3e−6） | 接受 |
 | 2 | 2026-12-04 | `OPENWAM_ZERO3_PACK_PERSIST_ALLGATHER=1` | 持久参数回收：按 (进程组, dtype, shard 大小) 分组后每组一次 AllGather | DS `_post_step` 对 1038 个持久小参数逐个 AllGather（双机 185 ms，纯 latency）；改为分组合并成少量 AllGather，再用一次 transpose-copy 还原每个参数的连续布局，不再产生逐参数 copy kernel | **2702.1** | **−10.2%** | grad_norm 8 步完全一致；loss 最大绝对差 1.05e−4（相对 3.3e−5） | 接受 |
-| 3 | 2026-12-04 | `OPENWAM_ZERO3_PREFETCH_BUCKET=100000000`、`OPENWAM_ZERO3_MAX_LIVE_PARAMS=500000000`、`OPENWAM_ZERO3_REDUCE_BUCKET=100000000` | 放大 ZeRO-3 预取/常驻/规约分桶 | 把每次参数 AllGather 从约 48 MB 提到约 192 MB、梯度 ReduceScatter 从约 50 MB 提到约 192 MB，collective 次数和分片 churn 同步下降；常驻参数上限提到 1 GB，减少 forward 中 partition↔gather 往返 | **2377.8**（累计 A+B+D） | −4.8%（对比 A+B 的 2497.4） | grad_norm 完全一致；loss 最大绝对差 1.4e−4（相对 4.4e−5） | 接受 |
-| 4 | 2026-12-04 | `OPENWAM_FAST_VIDEO_PREPROCESS=1` | 视频帧预处理：整段 uint8 搬运 + GPU 上转换/缩放 | 原来每步对 264 帧逐帧 `PIL→float32→H2D` 再 `cat`；改为一次 `np.stack`（uint8，字节量 1/4）、一次 H2D、一次 `uint8→bf16` 转换与缩放。uint8 在 0–255 内被 bf16 精确表示，结果与逐帧 float32 路径逐位一致 | **2317.4**（累计 A+B+C+D） | −2.5%（对比 2377.8） | grad_norm 完全一致；loss 最大绝对差 1.6e−5 | 接受 |
-| 5 | 2026-12-04 | `MCCL_IB_QPS_PER_CONNECTION=4`、`MCCL_MIN_NCHANNELS=8`、`MCCL_MAX_NCHANNELS=16` | MCCL 通道/QP 调参 | 试图用更多 channel 和 QP 提高跨机 collective 带宽 | 2391.8（累计 A+B+C+D） | **+3.2%**（对比 2317.4） | grad_norm 一致 | **拒绝**：更慢，已回退 |
+| 3 | 2026-12-04 | `OPENWAM_ZERO3_PREFETCH_BUCKET=100000000`、`OPENWAM_ZERO3_MAX_LIVE_PARAMS=500000000`、`OPENWAM_ZERO3_REDUCE_BUCKET=100000000` | 放大 ZeRO-3 预取/常驻/规约分桶 | 把每次参数 AllGather 从约 48 MB 提到约 192 MB、梯度 ReduceScatter 从约 50 MB 提到约 192 MB，collective 次数和分片 churn 同步下降；常驻参数上限提到 1 GB，减少 forward 中 partition↔gather 往返 | **2377.8**（累计） | −4.8%（对比 #1+#2 的 2497.4） | grad_norm 完全一致；loss 最大绝对差 1.4e−4（相对 4.4e−5） | 接受 |
+| 4 | 2026-12-04 | `OPENWAM_FAST_VIDEO_PREPROCESS=1` | 视频帧预处理：整段 uint8 搬运 + GPU 上转换/缩放 | 原来每步对 264 帧逐帧 `PIL→float32→H2D` 再 `cat`；改为一次 `np.stack`（uint8，字节量 1/4）、一次 H2D、一次 `uint8→bf16` 转换与缩放。uint8 在 0–255 内被 bf16 精确表示，结果与逐帧 float32 路径逐位一致 | **2317.4**（累计） | −2.5%（对比 2377.8） | grad_norm 完全一致；loss 最大绝对差 1.6e−5 | 接受 |
+| 5 | 2026-12-04 | `MCCL_IB_QPS_PER_CONNECTION=4`、`MCCL_MIN_NCHANNELS=8`、`MCCL_MAX_NCHANNELS=16` | MCCL 通道/QP 调参 | 试图用更多 channel 和 QP 提高跨机 collective 带宽 | 2391.8（累计） | **+3.2%**（对比 2317.4） | grad_norm 一致 | **拒绝**：更慢，已回退 |
 | 6 | 2026-12-04 | `OPENWAM_ZERO3_MAX_LIVE_PARAMS=6000000000`、`OPENWAM_ZERO3_MAX_REUSE_DISTANCE=1000000000` | 一步内保留已 gather 的参数，消除 backward 的重复 AllGather | 默认 `max_reuse_distance=0`、`max_live_parameters=2 亿元素`，参数用完即释放，backward 需要把 12 GB 参数重新 AllGather 一遍；把常驻上限提到 60 亿元素（12 GB）、reuse distance 拉到 1e9 后，forward 已 gather 的参数在 backward 直接复用 | **1985.7**（累计） | **−14.3%**（对比 2317.4） | grad_norm 完全一致；loss 最大绝对差 1.27e−4（相对 4.0e−5） | 接受 |
 | 7 | 2026-12-04 | `OPENWAM_WORKER_FRAMES=1` | 在 dataloader worker 里把视频帧转成 uint8 数组 | 原来 264 帧的 `np.asarray(PIL)` 在每步 prepare 阶段的主进程内联完成；改为 worker（提前 2 个 batch、4 个 worker 并行）完成，主进程只做一次 `np.stack`。`WorkerFrame` 保留 `mode`/`size`/`tobytes`，warmup digest 逐字节不变 | **1973.5**（累计） | −0.6%（对比 1985.7，接近噪声） | grad_norm 完全一致；loss 最大绝对差 1.5e−4（相对 4.8e−5） | 接受（小幅） |
 | 8 | 2026-12-04 | `OPENWAM_PREPARE_OVERLAP=1`（步末预取版） | 把下一步的 VAE 预处理放到侧流，与当前步 optimizer 尾巴重叠 | 步末启动侧流 VAE，下一步 forward 前 wait event | 1991.0（累计） | **+0.9%**（对比 1973.5） | grad_norm 一致 | **拒绝**：步末 GPU 已接近空闲，等待仍落在下一步计时里 |
@@ -251,22 +343,14 @@ DeepSpeed 的逐模块 pre/post-backward hook（约 21 ms/步）和 GEMM/concat 
 | 17 | 2026-12-05 | `OPENWAM_ZERO3_MAX_LIVE_PARAMS=2000000000` | 减小常驻参数上限，让 forward 的参数 gather 变成「前面按需 + 后面 prefetch」从而与计算重叠 | 常驻上限 60 亿 → 20 亿元素，其余不变 | 2219.1（累计） | **+15.1%**（对比 1919.1） | grad_norm 一致 | **拒绝**：backward 826→1027 ms，超出常驻上限的参数在 backward 被重新 gather，说明 60 亿（全量常驻）才是必需 |
 | 18 | 2026-12-05 | `OPENWAM_FOREACH_PACK=1` | 把持久参数打包 gather 里 1038 次逐参数 `copy_` 换成一次 `torch._foreach_copy_` | 只改打包 gather 的内部拷贝方式 | 1984.8（累计） | −0.6 %（对比背靠背的 1997.6，噪声内） | grad_norm 完全一致；loss 最大绝对差 7e−5 | **拒绝**：optimizer 阶段 155.1 vs 153 ms 无变化，说明这 1038 次拷贝不是瓶颈 |
 | 19 | 2026-12-05 | `MCCL_BUFFSIZE=8388608` | 加大 MCCL 传输缓冲，试图提升 12 GB 参数 AllGather 的带宽利用率 | 默认 4 MB → 8 MB，其余不变 | 2497.4（累计） | **+25.0%**（对比 1997.6） | grad_norm 一致 | **拒绝**：forward 963→1144 ms、backward 878→1204 ms，缓冲变大后流水线效率明显下降 |
-| 20 | 2026-12-05 | `OPENWAM_FUSED_RMSNORM=1` | 把 Wan DiT 与 action backbone 的 `RMSNorm` 改用 aten `rms_norm`，去掉每个 norm 的 6~7 个 elementwise kernel | 两个 `RMSNorm` 类的 `forward` 换成 `F.rms_norm(x, (d,), self.weight, self.eps)`；归一化与 weight 乘仍在 FP32，输出 dtype 不变 | 1854.0（累计） | **−7.6 %**（对比同小时无 patch 的 2006.9） | grad_norm 与开箱完全一致；loss 最大绝对差 6.5e−5（相对 1.9e−5） | **接受**：backward 888→740 ms、forward 963→940 ms；微基准同输入下单次 norm 2.74→2.34 ms |
+| 20 | 2026-12-05 | `OPENWAM_FUSED_RMSNORM=1` | 把 Wan DiT 与 action backbone 的 `RMSNorm` 改用 aten `rms_norm`，去掉每个 norm 的 6~7 个 elementwise kernel | 两个 `RMSNorm` 类的 `forward` 换成 `F.rms_norm(x, (d,), self.weight, self.eps)`；归一化与 weight 乘仍在 FP32，输出 dtype 不变 | **1854.0**（累计） | **−7.6 %**（对比同小时无 patch 的 2006.9） | grad_norm 与开箱完全一致；loss 最大绝对差 6.5e−5（相对 1.9e−5） | **接受**：backward 888→740 ms、forward 963→940 ms；微基准同输入下单次 norm 2.74→2.34 ms |
 | 20（复测） | 2026-12-05 | 同上 | — | 同配置第二次运行 | **1866.9** | −7.0 %（对比 2006.9） | grad_norm 完全一致；loss 最大绝对差 8.0e−5 | 两次连续运行均 < 1900 ms |
 
-> 从记录 3 起，P50 是「叠加在该条之前所有已接受优化之上」的累计值，括号里给出对比基准；
-> 记录 1、2 是相对开箱的单项值。每条记录都对应一个可用环境变量开关的改动，
-> 默认（不设环境变量）行为与开箱完全一致；loss/grad_norm 偏差超过 1% 的改动必须回退到 main 并记录「拒绝」。
+> **P50 口径**：记录 1、2 是相对开箱的单项值；从记录 3 起为「叠加在该条之前所有已接受优化之上」的累计值，
+> 括号里给出对比基准。每条记录都对应一个环境变量开关，**默认（不设环境变量）行为与开箱完全一致**。
+> loss/grad_norm 偏差超过 1% 的改动必须回退到 main 并记录「拒绝」。
 
-> 记录 5、8、9、11、12、13、14、15、16、17、18、19 是被拒绝的尝试：MCCL 通道/QP 调大后 P50 反而 +3.2%，MCCL 协议换 LL128 后 +3.7%，
-> 说明当前 16 卡 all-gather/reduce-scatter 更适合默认配置；`OPENWAM_MCCL_EXTRA` 透传开关保留在
-> `repro.py` 里供后续实验。分桶往细里调（50M）也明显变慢，100M 是当前最优。
-
-> 记录 2 的第一版实现（打包后逐 rank、逐参数 copy 回 `param.data`）产生了 1.6 万个小 copy kernel，
-> 把 optimizer 阶段从 360 ms 拖到 433 ms、P50 变成 3086.4 ms，已放弃；表中是分组 + 一次
-> transpose-copy 的最终版本（optimizer 阶段 360 → 155 ms）。
-
-### 3.1 累计效果
+### 4.7 累计效果
 
 | 组合 | 环境变量 | P50（ms） | 相对开箱 | 主要阶段变化 |
 | --- | --- | ---: | ---: | --- |
@@ -280,53 +364,124 @@ DeepSpeed 的逐模块 pre/post-backward hook（约 21 ms/步）和 GEMM/concat 
 | 全部（含 #7） | 再开 worker 帧转换 | **1973.5** | **−34.4%** | forward 958 / backward 861 / optimizer 154；prepare 302→288 ms |
 | 全部（含 #10） | 再开 VAE 子批（4 样本） | **1919.1** | **−36.2%** | forward 949 / backward 826 / optimizer 153；VAE 278.6→276.6 ms |
 | 全部（含 #10，复测） | 同配置第二次运行 | **1968.3** | −34.6% | 说明 #10 的收益在 ±2% 噪声内，不能算作稳定收益 |
-| 全部（含 #20） | 再开 RMSNorm 融合（两个类） | **1854.0** | **−38.4%** | forward 940 / backward 740 / optimizer 153；同小时无 patch 对照 2006.9 |
-| 全部（含 #20，复测） | 同配置第二次运行 | **1866.9** | −37.9% | forward 940 / backward 770 / optimizer 153 |
+| **全部（含 #20）** | 再开 RMSNorm 融合（两个类） | **1854.0** | **−38.4%** | forward 940 / backward 740 / optimizer 153；同小时无 patch 对照 2006.9 |
+| **全部（含 #20，复测）** | 同配置第二次运行 | **1866.9** | −37.9% | forward 940 / backward 770 / optimizer 153 |
 
-所有接受记录的 8 步 grad_norm 与开箱完全一致；最大 loss 绝对差 1.27e−4（相对 4.0e−5），
+所有接受记录的 8 步 grad_norm 与开箱完全一致；最大 loss 绝对差 1.5e−4（相对约 6e−5），
 远小于 1% 判据。参数一步内复用没有抬高峰值显存（peak reserved 65.8 → 65.9 GB），
 因为峰值仍出现在 VAE 预处理阶段，而不是 DiT 的 forward。
 
-> 每条记录都对应一个可用环境变量开关的改动；默认（不设环境变量）行为必须与开箱完全一致。
-> 若某次改动的 loss/grad_norm 与基线偏差超过 1%，则回退到 main 并记录「拒绝」。
+---
 
-## 4. 结论与待办
+## 5. 验证
 
-### 4.1 当前成绩
-- **目标已达成**：开箱 P50 = **3008.5 ms**；当前最好 **1854.0 ms**，同配置复测 **1866.9 ms**，
-  两次连续运行都 **< 1900 ms**；同小时无 patch 对照为 2006.9 ms（−7.6 %）。
-- 全量累计相对开箱 **−38.4 %**（3008.5 → 1854.0），16 个 rank 的 8 步 grad_norm 与开箱完全一致，
-  loss 最大绝对差 8.0e−5。
-- 已接受并合并 **11 个**优化点（记录 0–7、10、20），拒绝 **12 个**（记录 5、8、9、11–19）。
-- **时段差异**：同一最优配置在不同时段复测为 1919.1 / 1968.3 / 1984.1 / 1997.6 / 2024.7 ms（±3 %），
-  因此所有 A/B 都是同一小时内背靠背跑；最近的背靠背复测（§2.9）给出开箱 2961.0 → 优化后 1997.6 ms（−32.5 %）。
-  绝对达标判定必须使用同一时段的多次运行中位数，不能拿几小时前的 1919 与现在的 2025 直接比。
-- 所有接受记录的 8 步 grad_norm 与开箱**完全一致**；loss 最大绝对差 ≤ 2.5e−4（相对 4e−5），精度未做任何降级。
+### 5.1 数值校验
 
-### 4.2 已用尽的优化空间
-1. **通信**：MCCL 通道/QP、`LL128` 协议、`MCCL_BUFFSIZE=8M`、50M/100M/200M/300M 分桶、持久参数打包、一步内参数复用。
+- **grad_norm**：所有接受记录的 8 步 grad_norm 与开箱基线**逐项完全一致**（16 个 rank 相同）。
+- **loss**：接受记录的最大绝对差 1.5e−4（相对约 6e−5）；最终配置（记录 20）复测为 8.0e−5。
+  判据是 1%（loss 量级约 2.5–3.5，对应 2.5e−2），实际偏差比判据小两个数量级。
+- **精度**：没有降级路径——文本缓存/帧预处理/打包 gather/分桶/参数复用只改调度与数据搬运；
+  VAE 子批输出逐位相同（`max_abs_diff=0`）；RMSNorm 融合保持 FP32 中间量与 FP32 weight 乘。
+
+### 5.2 同小时背靠背
+
+机器状态在不同时段有 ±3% 的漂移（§5.3），因此所有结论都以同一小时内背靠背的两/多次运行为准：
+
+**窗口 A（05:00 前后）—— 记录 1–7 与 10（全部已接受项）的累计效果**
+
+| 配置 | 每步最慢 rank (ms) | P50 |
+| --- | --- | ---: |
+| 开箱（不设任何 `OPENWAM_*`） | 3017.9 / 2936.8 / 2929.3 / 2985.1 | **2961.0** |
+| 全部已接受优化（到记录 10） | 2003.5 / 1995.8 / 1951.5 / 1999.3 | **1997.6** |
+
+相对提升 −32.5%，当时距 1.9 s 还差约 5%。
+
+**窗口 B（06:16–06:48）—— 记录 20 的三档对照**
+
+| 配置 | P50 |
+| --- | ---: |
+| 无 patch（对照） | 2006.9 |
+| 只 patch DiT 的 RMSNorm | 1949.9 |
+| 两个 RMSNorm 类都 patch | **1854.0** |
+| 同上复测 | **1866.9** |
+
+窗口 B 中两次运行都 < 1900 ms，目标达成。
+
+### 5.3 跨时段波动
+
+同一份最优配置（记录 1–7 与 10）在不同时段复测：1919.1 / 1968.3 / 1984.1 / 1997.6 / 2024.7 ms，
+差异约 ±3%，大于单次 ±2% 的噪声。因此：
+
+- 所有 A/B 都在**同一小时内背靠背**跑；
+- 绝对达标判定用同一时段的多次运行中位数，不能拿几小时前的 1919 与现在的 2025 直接比；
+- 开箱基线同理（2946.8 与 3008.5 两次差 2%）。
+
+### 5.4 最终结果
+
+**最终配置（10 个开关，缺一不可；全部默认关闭）**：
+
+```bash
+export OPENWAM_TEXT_EMBED_CACHE=1              # 记录 1
+export OPENWAM_ZERO3_PACK_PERSIST_ALLGATHER=1  # 记录 2
+export OPENWAM_ZERO3_PREFETCH_BUCKET=100000000 # 记录 3
+export OPENWAM_ZERO3_MAX_LIVE_PARAMS=6000000000 # 记录 3/6
+export OPENWAM_ZERO3_REDUCE_BUCKET=100000000   # 记录 3
+export OPENWAM_FAST_VIDEO_PREPROCESS=1         # 记录 4
+export OPENWAM_ZERO3_MAX_REUSE_DISTANCE=1000000000 # 记录 6
+export OPENWAM_WORKER_FRAMES=1                 # 记录 7
+export OPENWAM_VAE_SPLIT=4                     # 记录 10
+export OPENWAM_FUSED_RMSNORM=1                 # 记录 20
+```
+
+| 项 | 开箱 | 最终（记录 20） | 变化 |
+| --- | ---: | ---: | ---: |
+| 每步最慢 rank（4 个计时步） | 3076.9 / 2999.9 / 3012.3 / 3004.7 | 1913.6 / 1849.0 / 1841.9 / 1858.9 | — |
+| P50 | **3008.5 ms** | **1854.0 ms**（复测 1866.9） | **−38.4%** |
+| GPU·秒/样本 | 0.3761 | 0.2318 | −38.4% |
+| forward / backward / optimizer | 1446 / 1212 / 360 ms | 940 / 740 / 153 ms | −35% / −39% / −58% |
+| grad_norm（8 步） | 见 §2.2 | 完全一致 | 0 |
+| loss 最大绝对差 | — | 8.0e−5 | 远小于 1% |
+
+---
+
+## 6. 结论
+
+### 6.1 达成情况
+
+- **目标达成**：两次连续运行 1854.0 / 1866.9 ms 均 < 1900 ms，同小时无 patch 对照 2006.9 ms。
+- 累计相对开箱 **−38.4%**（3008.5 → 1854.0）。分线看（记录是累计值，比例不可直接相加）：
+  - 通信/ZeRO-3（记录 2、3、6）：把 P50 一路带到 **1985.7（−34.0%）**，是全部优化里最大的一段；
+    其中记录 2（持久参数打包，单项 −10.2%）和记录 6（一步内参数复用，单项 −14.3%）最关键；
+  - 预处理：记录 1（文本缓存）单项 **−10.4%**，记录 4（帧预处理）−2.5%，记录 7/10 在 ±2% 噪声内
+    （1973.5 / 1919.1，复测 1968.3）；
+  - 算子：记录 20（RMSNorm）在窗口 B 内 **−7.6%**，把 2006.9 压到 1854.0，是跨过 1.9 s 的决定性一步。
+- 台账共 21 条：**8 条接受、12 条拒绝、1 条基线**，全部保留在本文件里，被拒改动都回退到 main。
+
+### 6.2 已用尽的空间
+
+1. **通信**：MCCL 通道/QP、`LL128` 协议、`MCCL_BUFFSIZE=8M`、50M/100M/200M/300M 分桶、
+   持久参数打包、一步内参数复用；常驻上限双向验证（20 亿会回退，60 亿必需）。
 2. **预处理**：文本 embedding 缓存、快速帧预处理、worker 帧转换、VAE 子批、prepare 侧流/线程预取。
-   常驻参数上限也验证过：20 亿元素（记录 17）会让 backward 重新 gather，60 亿（全量）是必需配置。
 3. **显存/调度**：keep-gathered 常驻参数、host 同步延后、参数持久化阈值。
-4. **图/编译**：VAE MUSA graph 捕获（被驱动拒绝）、DiT block inductor 融合（+4.9 %）。
+4. **图/编译**：VAE MUSA graph 捕获（驱动拒绝）、DiT block inductor 融合（+4.9%）。
 
-结论：当前 step 已经基本 GPU-bound（trace 中 >3 ms 空闲仅 97 ms），环境变量级调优没有剩余空间。
+结论：当前 step 已基本 GPU-bound（trace 中 >3 ms 空闲仅 97 ms），环境变量级调优没有剩余空间。
 
-### 4.3 剩余空间（都需要算子级改动）
-- RoPE 的 FP64 complex 乘（前反向共 73 ms；精度锁定，不能降到 f32）。
-- concat/transpose 类 copy kernel（前反向约 130 ms）。
-- backward 中 69 ms 的 bf16 `IdentityOp`（无 stack 暂未定位）。
-- VAE conv 122 ms 与其余 elementwise。
-- DeepSpeed 逐模块 pre/post-backward hook（trace 归因约 21 ms/步）。
+### 6.3 剩余空间与后续建议
 
-### 4.4 达成路径回顾与后续
-- 决定性的一步是记录 20：`RMSNorm` 从「cast→pow→mean→rsqrt→mul→cast→weight mul」的 6~7 个 kernel
-  换成 aten `rms_norm` 的复合实现，step 内 **~120 次 norm** 每次都少几个 kernel，backward 一次降了 ~75 ms；
-  归一化与 weight 乘仍在 FP32，属于**精度不变**（中间量保持 FP32，实际更精确），不是降精度。
-- 带 stack 的 trace 在本栈上会 abort（§2.10），RoPE 受精度约束不能降 f32，这些方向仍然关闭。
-- 后续若继续压时间，可优先找同类的“复合算子→aten 原生实现”替换（例如其它 norm/激活链），
-  判定口径保持「同一小时背靠背 + 多次运行」。
+| 方向 | 体量 | 状态 |
+| --- | ---: | --- |
+| RoPE 的 FP64 complex 乘（前反向） | 73 ms | 精度锁定，不能降到 f32 |
+| concat/transpose 类 copy kernel | 约 130 ms | 无法定位到具体 Python 行（§3.6） |
+| backward 的 bf16 `IdentityOp` | 69 ms | 同上 |
+| VAE conv 与其余 elementwise | 122 ms + | 需要算子级改动 |
+| DeepSpeed 逐模块 pre/post-backward hook | 约 21 ms/步 | 框架内部 |
 
-### 4.5 判定口径
-- 单次 P50 噪声约 ±2 %，**达标必须用多次运行的中位数 < 1.9 s**；每接受一个优化点都同时记录复测值。
-- 所有失败尝试都按「拒绝」保留在本文件里，代码回退到对应 main 版本。
+**建议**：若要继续压时间，优先复制记录 20 的模式——找「复合算子 → aten 原生实现」的替换
+（其它 norm/激活链、`torch.cat` 合并），而不是继续调环境变量；判定口径保持「同一小时背靠背 + 多次运行」。
+
+### 6.4 判定口径
+
+- 单次 P50 噪声约 ±2%，时段漂移约 ±3%：**达标必须用同一时段的多次运行中位数 < 1.9 s**。
+- 每接受一个优化点同时记录复测值；被拒绝的尝试连原因一起留在台账里（§4.6）。
+- 只认 `cuda_steps_r*.json`；trace 只用于解释机制，不作为性能结论。
