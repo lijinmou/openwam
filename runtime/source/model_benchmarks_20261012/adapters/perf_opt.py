@@ -19,6 +19,8 @@ VAE_GRAPH = "OPENWAM_VAE_GRAPH"
 FUSED_RMSNORM = "OPENWAM_FUSED_RMSNORM"
 CONTIG_MODULATE = "OPENWAM_CONTIG_MODULATE"
 ROPE_FP32 = "OPENWAM_ROPE_FP32"
+NO_ATTN_CKPT = "OPENWAM_NO_ATTN_CKPT"
+SINGLE_ALLGATHER = "OPENWAM_ZERO3_SINGLE_ALLGATHER"
 
 
 def _on(name):
@@ -326,6 +328,42 @@ def install_rope_fp32(model):
     print(f"OPENWAM_ROPE_FP32 patched {patched}", flush=True)
 
 
+def install_no_attn_ckpt(model):
+    """Drop the per-layer ``torch.utils.checkpoint`` around the mixed attention.
+
+    ``DualSystemMoTDriver`` defaults to ``mot_checkpoint_mixed_attn=True``, so
+    every layer's mixed SDPA runs inside ``torch.utils.checkpoint`` and is
+    recomputed during backward.  Block-level checkpointing is already off
+    (``use_gradient_checkpointing: false``), and the run peaks at ~57.7 GB of
+    85.8 GB, so keeping the attention activations is affordable; the recompute
+    plus checkpoint bookkeeping is not.
+    """
+    patched = []
+    seen = set()
+
+    def visit(obj):
+        if obj is None or id(obj) in seen:
+            return
+        seen.add(id(obj))
+        if getattr(obj, "mot_checkpoint_mixed_attn", False):
+            obj.mot_checkpoint_mixed_attn = False
+            patched.append(type(obj).__name__)
+
+    visit(model)
+    # The MoT driver hangs off the architecture as ``_mot_driver`` (a plain
+    # attribute, not an nn.Module child), so modules() alone misses it.
+    for name in ("_mot_driver", "mot_driver"):
+        visit(getattr(model, name, None))
+    for module in model.modules():
+        visit(module)
+        for name in ("_mot_driver", "mot_driver"):
+            visit(getattr(module, name, None))
+    if patched:
+        print(f"OPENWAM_NO_ATTN_CKPT patched {patched}", flush=True)
+    else:
+        print("OPENWAM_NO_ATTN_CKPT skipped: driver not found", flush=True)
+
+
 def install_zero3_keep_gathered():
     """Keep the bf16 parameter partitions gathered across optimizer steps.
 
@@ -368,19 +406,45 @@ def install_packed_persistent_allgather():
         return
     original = ZeroParamCoordinator._allgather_params_coalesced
 
+    single = _on(SINGLE_ALLGATHER)
+
     def packed(self, param_list, hierarchy=0, quantize=False):
-        if (quantize or len(param_list) < 128
-                or any(p.ds_tensor.numel() > 262_144 for p in param_list)):
+        if quantize or not param_list:
+            return original(self, param_list, hierarchy, quantize)
+        if any(hasattr(p, "ds_secondary_tensor") for p in param_list):
+            return original(self, param_list, hierarchy, quantize)
+        if not single and (len(param_list) < 128
+                           or any(p.ds_tensor.numel() > 262_144 for p in param_list)):
             return original(self, param_list, hierarchy, quantize)
         groups = {}
         for param in param_list:
             group = self.get_partition_dp_group(param)
-            key = (id(group), param.dtype, param.ds_tensor.ds_numel)
+            # With SINGLE_ALLGATHER every shard of a dtype shares one collective;
+            # otherwise keep DeepSpeed's equal-size grouping.
+            key = (id(group), param.dtype) if single else (
+                id(group), param.dtype, param.ds_tensor.ds_numel)
             groups.setdefault(key, (group, []))[1].append(param)
         for group, params in groups.values():
             world = dist.get_world_size(group=group)
-            count, size = len(params), params[0].ds_tensor.ds_numel
             dtype = params[0].dtype
+            if single:
+                sizes = [p.ds_tensor.ds_numel for p in params]
+                offsets = [0]
+                for size in sizes:
+                    offsets.append(offsets[-1] + size)
+                total = offsets[-1]
+                packed_in = torch.empty(total, dtype=dtype, device=self.local_device)
+                for index, param in enumerate(params):
+                    packed_in[offsets[index]:offsets[index + 1]].copy_(
+                        param.ds_tensor.data.reshape(-1))
+                packed_out = torch.empty(total * world, dtype=dtype, device=self.local_device)
+                dist.all_gather_into_tensor(packed_out, packed_in, group=group)
+                view = packed_out.view(world, total)
+                for index, param in enumerate(params):
+                    chunk = view[:, offsets[index]:offsets[index + 1]].reshape(-1)
+                    param.data = chunk[:param.ds_numel].view(param.ds_shape)
+                continue
+            count, size = len(params), params[0].ds_tensor.ds_numel
             packed_in = torch.empty(count * size, dtype=dtype, device=self.local_device)
             for index, param in enumerate(params):
                 packed_in[index * size:(index + 1) * size].copy_(param.ds_tensor.data.reshape(-1))
@@ -488,3 +552,5 @@ def install_perf_options(model=None):
         install_contig_modulate(model)
     if model is not None and _on(ROPE_FP32):
         install_rope_fp32(model)
+    if model is not None and _on(NO_ATTN_CKPT):
+        install_no_attn_ckpt(model)
