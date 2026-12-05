@@ -4,24 +4,19 @@
 > 所有试过但没收益的改动集中在这里。每条都按同一个格式写：
 > **开关 → 想法 → 实测 → 无法提升的根因 →（什么时候可以翻案）**。
 >
-> 判定口径与主文档一致：同一小时内背靠背 A/B，默认 4 预热 + 4 计时（后期 20–40 ms 级的实验改用
-> 2 预热 + 4 计时并多跑几次），必要时用 kernel 级 trace 交叉验证；**只认 `cuda_steps_r*.json`**。
+> 测量协议、基线、数值判据、集群信息都在主文档 §1–§2，这里不重复。
 > 编号 R1–R24 为本文件独立编号，与主文档的 #1–#10 不重叠。
 
-## 索引
+## 条目一览
 
-| 组 | 条目 | 一句话结论 |
-| --- | --- | --- |
-| A. 通信 | R1–R5 | 加通道/QP、换协议、加大 buffer、合并成一个大 collective、关掉预取，全部更慢 |
-| B. 分桶与持久化 | R6–R11 | 分桶不能更细、常驻上限不能更小也不能更大、持久阈值不能全开 |
-| C. 显存与调度 | R12–R14 | 延后同步无收益；prepare 与 optimizer 的重叠被主线程阻塞吃掉 |
-| D. 图与编译 | R15–R16 | MUSA graph 不可用（驱动限制）；inductor 编译净亏 |
-| E. 算子与精度 | R17–R20 | RoPE fp32、addcmul、attention 不 checkpoint、channels_last_3d 都不划算 |
-| F. 切分与拷贝 | R21–R22 | VAE 切分档位无差别；foreach 拷贝在噪声内 |
-| G. 早期评估 | R23 | AdaLN 连续化第一次只做了 kernel 级验证，后来用短协议测出整步收益（已接受） |
-| H. 算子替换 | R24 | deep_gemm / cublaslt / mate / flash_attn_3 / apex 都没有可拿的收益 |
-
----
+- **A. 通信**：R1 通道/QP · R2 LL128 · R3 传输缓冲 · R4 合并大 collective · R5 关闭预取
+- **B. 分桶与持久化**：R6 细分桶 · R7 常驻上限调小 · R8 常驻上限调大 · R9 全部持久 · R10 跳过 AVAILABLE · R11 参数常驻首评
+- **C. 显存与调度**：R12 延后同步 · R13 步末侧流 prepare · R14 forward 后侧流 prepare
+- **D. 图与编译**：R15 VAE graph · R16 DiT block 编译
+- **E. 算子与精度**：R17 RoPE fp32 · R18 addcmul · R19 关 attention checkpoint · R20 channels_last_3d
+- **F. 切分与拷贝**：R21 VAE 切分档位 · R22 foreach 拷贝
+- **G. 早期评估**：R23 AdaLN 连续化首评（后被接受）
+- **H. 算子替换**：R24 deep_gemm / cublaslt / mate / flash_attn_3 / apex
 
 ## A. 通信
 
@@ -251,37 +246,6 @@
 
 - **根因**：muDNN 的 `musa_asm_bf16bf16bf16bf16gemm_*` 与这些库在同一水平；
   没有可以「白拿」的算子替换。再往下只能写融合 kernel（AdaLN+norm、VAE conv 布局），属 C++/muDNN 级改造。
-
----
-
-## 汇总表
-
-| # | 开关 / 改动 | 结论 | 根因（一句话） |
-| ---: | --- | --- | --- |
-| R1 | MCCL 通道/QP | +3.2% | HCA 已打满，加 channel 只是加开销 |
-| R2 | `MCCL_PROTO=LL128` | +3.7% | 大包传输下带宽不如默认协议 |
-| R3 | `MCCL_BUFFSIZE=8M` | +25.0% | staging 内存翻倍，挤占计算空间 |
-| R4 | 单次 12 GB AllGather | +21 ms | 失去小 collective 与计算的重叠 |
-| R5 | 关闭预取 | +182 ms | 预取是遮掩，不是开销 |
-| R6 | 50M 分桶 | +7.7% | collective 次数翻倍，固定开销上升 |
-| R7 | `MAX_LIVE=2e8` | +15.1% | 参数被重新 gather，通信付两遍 |
-| R8 | `MAX_LIVE=2e10` | +43 ms | 常驻过多，显存压力拖慢计算 |
-| R9 | `PERSIST_THRESHOLD=1e11` | OOM | 持久=常驻，显存放不下 |
-| R10 | 跳过 AVAILABLE 参数 | ±0 | 剩下的 gather 是预取路径，不是重建 |
-| R11 | KEEP_GATHERED 首评 | −0.7%（噪声） | 当时通信健康；晚些翻案为 #9 |
-| R12 | `DEFER_SYNC` | +2.4% | 非 profile 运行时没有可省的同步 |
-| R13 | 步末侧流 prepare | +0.9% | 等待被挪进下一步计时窗口 |
-| R14 | forward 后侧流 prepare | −1.4%（噪声） | host 侧提交阻塞 293 ms 未解决 |
-| R15 | VAE MUSA graph | 失败 | muDNN workspace 不是 graph-safe |
-| R16 | DiT block 编译 | +4.9% | 融合收益被 dispatch/图切分抵消 |
-| R17 | RoPE fp32 | −10 ms | 当前配置下 RoPE 已不是大头 |
-| R18 | `addcmul` 融合 | +43 ms | MUSA 广播路径更慢 |
-| R19 | 关 attention checkpoint | +21 ms | 重算比保存激活便宜 |
-| R20 | channels_last_3d | 更慢 | muDNN 内部照样转置 |
-| R21 | VAE_SPLIT 1/8 | ±10 ms | 串行时间因果循环，与切分无关 |
-| R22 | `FOREACH_PACK` | −0.6%（噪声） | 拷贝已被 transpose-copy 吸收 |
-| R23 | CONTIG_MODULATE 首评 | −17.6 ms（kernel） | 端到端噪声掩盖；后翻案为 #10 |
-| R24 | 算子替换调研 | ≤4% / 不可用 | muDNN 已同水平，无白拿收益 |
 
 ---
 
