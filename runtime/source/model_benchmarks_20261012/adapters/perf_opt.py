@@ -25,8 +25,22 @@ SKIP_AVAILABLE_GATHER = "OPENWAM_ZERO3_SKIP_AVAILABLE_GATHER"
 FUSED_MODULATE = "OPENWAM_FUSED_MODULATE"
 
 
-def _on(name):
-    return os.environ.get(name) == "1"
+def _on(name, default=False):
+    """Read an on/off switch.
+
+    Accepted options default to ON so an environment built from main reproduces
+    the tuned step; set the variable to "0" to get the untuned behaviour back.
+    Rejected experiments keep default=False and are documented in REJECTED.md.
+    """
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value == "1"
+
+
+def _int_env(name, default):
+    value = os.environ.get(name)
+    return default if value in (None, "") else int(value)
 
 
 def _find_module(suffix):
@@ -137,7 +151,7 @@ def install_vae_split():
     module = _encode_module()
     if getattr(module, "_openwam_vae_split", False):
         return
-    split = int(os.environ.get(VAE_SPLIT, "0"))
+    split = _int_env(VAE_SPLIT, 4)
     if split <= 1:
         return
     original = module.encode_video
@@ -555,21 +569,21 @@ def install_perf_options(model=None):
     if model is not None and _on("OPENWAM_PREPARE_TIMER"):
         install_prepare_timer(model)
         install_prepare_detail(model)
-    if _on(TEXT_EMBED_CACHE):
+    if _on(TEXT_EMBED_CACHE, default=True):
         install_text_embed_cache()
-    if _on(FAST_VIDEO_PREPROCESS):
+    if _on(FAST_VIDEO_PREPROCESS, default=True):
         install_fast_video_preprocess()
-    if _on(VAE_SPLIT):
+    if _int_env(VAE_SPLIT, 4) > 1:
         install_vae_split()
-    if _on(KEEP_GATHERED):
+    if _on(KEEP_GATHERED, default=True):
         install_zero3_keep_gathered()
     if _on(VAE_GRAPH):
         install_vae_graph()
-    if _on(PACK_PERSISTENT_ALLGATHER):
+    if _on(PACK_PERSISTENT_ALLGATHER, default=True):
         install_packed_persistent_allgather()
-    if model is not None and _on(FUSED_RMSNORM):
+    if model is not None and _on(FUSED_RMSNORM, default=True):
         install_fused_rmsnorm(model)
-    if model is not None and _on(CONTIG_MODULATE):
+    if model is not None and _on(CONTIG_MODULATE, default=True):
         install_contig_modulate(model)
     if model is not None and _on(ROPE_FP32):
         install_rope_fp32(model)

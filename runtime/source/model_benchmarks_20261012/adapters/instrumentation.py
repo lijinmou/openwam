@@ -147,7 +147,7 @@ class WorkerFrame:
 
 def worker_frames_enabled():
     import os
-    return os.environ.get("OPENWAM_WORKER_FRAMES") == "1"
+    return os.environ.get("OPENWAM_WORKER_FRAMES", "1") == "1"
 
 
 def capture_video_frames(sample):
