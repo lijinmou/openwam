@@ -15,6 +15,7 @@ PACK_PERSISTENT_ALLGATHER = "OPENWAM_ZERO3_PACK_PERSIST_ALLGATHER"
 FAST_VIDEO_PREPROCESS = "OPENWAM_FAST_VIDEO_PREPROCESS"
 VAE_SPLIT = "OPENWAM_VAE_SPLIT"
 KEEP_GATHERED = "OPENWAM_ZERO3_KEEP_GATHERED"
+POST_DIVIDE = "OPENWAM_ZERO3_POST_DIVIDE"
 VAE_GRAPH = "OPENWAM_VAE_GRAPH"
 FUSED_RMSNORM = "OPENWAM_FUSED_RMSNORM"
 CONTIG_MODULATE = "OPENWAM_CONTIG_MODULATE"
@@ -386,6 +387,71 @@ def install_no_attn_ckpt(model):
         print("OPENWAM_NO_ATTN_CKPT skipped: driver not found", flush=True)
 
 
+def install_zero3_post_divide():
+    """Divide the reduced partition instead of the 12 GB reduce-scatter input.
+
+    ``reduce_scatter_coalesced`` pre-divides the whole coalesced buffer by the
+    world size (one 12 GB in-place pass), then reduce-scatters with SUM.  Since
+    every rank only keeps ``1/world`` of the result, dividing *after* the
+    collective touches 1/16 of the data (0.75 GB) and removes a 12 GB
+    read+write from the critical path.  The net scale is identical; only the
+    bf16 rounding point moves (sum-then-divide instead of divide-then-sum).
+    """
+    try:
+        import math
+        import torch
+        import torch.distributed as dist
+        from deepspeed.runtime.comm import coalesced_collectives as cc
+    except Exception:
+        return
+    if getattr(cc, "_openwam_post_divide", False):
+        return
+    original = cc.reduce_scatter_coalesced
+    rs_fn = cc._torch_reduce_scatter_fn
+    cat = cc.instrument_w_nvtx(torch.cat)
+
+    @torch.no_grad()
+    def reduce_scatter_coalesced_post_divide(tensors, group=None):
+        this_rank = dist.get_rank(group)
+        world = dist.get_world_size(group)
+        chunks = [None] * len(tensors)
+        for index, tensor in enumerate(tensors):
+            flat = tensor.view(-1)
+            size = math.ceil(tensor.numel() / world)
+            chunks[index] = [flat[rank * size:rank * size + size] for rank in range(world)]
+        padded = tuple(math.ceil(t.numel() / world) for t in tensors)
+        if len(tensors) == 1 and tensors[0].numel() % world == 0:
+            buffer = tensors[0].view(-1)
+        else:
+            pieces = []
+            for rank in range(world):
+                for index in range(len(tensors)):
+                    piece = chunks[index][rank]
+                    pieces.append(piece)
+                    pad = padded[index] - piece.numel()
+                    if pad > 0:
+                        pieces.append(torch.empty(pad, dtype=piece.dtype, device=piece.device))
+            buffer = cat(pieces)
+        mine = buffer.chunk(world)[this_rank]
+        rs_fn(buffer, mine, group=group)
+        mine.div_(world)
+        output = [None] * len(tensors)
+        offset = 0
+        for index in range(len(tensors)):
+            output[index] = mine.narrow(0, offset, chunks[index][this_rank].numel())
+            offset += padded[index]
+        return output
+
+    cc.reduce_scatter_coalesced = reduce_scatter_coalesced_post_divide
+    cc._openwam_post_divide = True
+    try:
+        from deepspeed.runtime.zero import stage3
+        stage3.reduce_scatter_coalesced = reduce_scatter_coalesced_post_divide
+    except Exception:
+        pass
+    return original
+
+
 def install_zero3_keep_gathered():
     """Keep the bf16 parameter partitions gathered across optimizer steps.
 
@@ -577,6 +643,9 @@ def install_perf_options(model=None):
         install_vae_split()
     if _on(KEEP_GATHERED, default=True):
         install_zero3_keep_gathered()
+    if _on(POST_DIVIDE, default=True):
+        install_zero3_post_divide()
+        print("OPENWAM_ZERO3_POST_DIVIDE patched", flush=True)
     if _on(VAE_GRAPH):
         install_vae_graph()
     if _on(PACK_PERSISTENT_ALLGATHER, default=True):
