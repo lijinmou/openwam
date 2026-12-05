@@ -120,38 +120,40 @@ Accelerate `1.12.0`、Transformers `5.19.0`、MCCL `2.11.4`。除让复现包在
 
 ## 3. 诊断：时间花在哪里
 
-### 3.1 kernel 构成（开箱，单机 8 卡完整一步的 trace）
+### 3.1 kernel 构成（开箱，双机 16 卡完整一步的 trace）
 
-| 阶段 | 主要项 | 时间 |
-| --- | --- | ---: |
-| forward | elementwise（5007 次小 kernel） | 300.8 ms |
-| | GEMM（836） | 227.1 ms |
-| | VAE 3D 卷积（93） | 129.5 ms |
-| | copy/cat/concat（2405） | 128.0 ms |
-| | AllGather（245） | 114.7 ms |
-| | attention（117） | 33.3 ms |
-| backward | elementwise（8702） | 274.4 ms |
-| | GEMM（1224） | 187.2 ms |
-| | ReduceScatter（273） | 121.3 ms |
-| | AllGather（243） | 109.3 ms |
-| | copy/cat（4955） | 63.6 ms |
-| | grad-norm reduce（1339） | 52.5 ms |
-| optimizer | AllGather（1038，`_post_step` 持久参数回收） | 78.4 ms |
-| | AdamW（`multi_tensor_apply` 288） | 77.0 ms |
-
-同一份数据也说明 kernel 之间还有约 0.9 s 的等待/发射空隙，所以优化不能只盯单个 kernel，
-还要看通信与 CPU 等待（§3.5）。
-
-### 3.2 双机复核：跨机新增开销都在通信
+`tools/profile_trace.py` 在双机上抓完整一步（`--no-with-stack --no-record-shapes`，
+被采样的是预热步，计时步不受影响），按阶段聚合：
 
 | 阶段 | kernel 合计 | 主要项 |
 | --- | ---: | --- |
-| forward | 1053 ms | elementwise 303（5007 次）、GEMM 237、AllGather 185、copy/cat 138、VAE 卷积 133 |
+| forward | 1053 ms | elementwise 303（5007 次）、GEMM 237、AllGather 185、copy/cat 138、VAE 卷积 133、attention 33 |
 | backward | 1039 ms | elementwise 291（8702 次）、GEMM 228、ReduceScatter 182、AllGather 137、copy/cat 81、grad-norm reduce 55 |
 | optimizer | 267 ms | 持久参数 AllGather **185（1038 次小 gather）**、AdamW 38、reduce 30 |
 
-相对单机：AllGather 115+109 → 185+137 ms，持久参数回收 78 → 185 ms，ReduceScatter 121 → 182 ms。
-**跨机新增的时间基本都花在通信上**，forward/backward 的 kernel 构成与单机一致。
+三个观察直接决定了后面的优化方向：
+
+1. **通信在三个阶段的占比都很高**：参数 AllGather 185（forward）+ 137（backward）、
+   ReduceScatter 182、持久参数回收 185——合计约 690 ms，而整步只有 3000 ms。
+2. **持久参数回收是 1038 次小 gather 堆出来的**（185 ms），是纯 latency 而不是带宽。
+3. **elementwise 在 forward/backward 各占约 300 ms**，来自 VAE 与 AdaLN 的逐元素链。
+
+kernel 之间还有约 0.9 s 的等待/发射空隙（双机 trace：forward span 1060 ms / kernel 732 ms、
+backward span 1278 ms / kernel 689 ms，见 §3.4），所以优化不能只盯单个 kernel，
+还要看通信与 CPU 等待（§3.5）。
+
+### 3.2 通信开销的构成
+
+双机 trace 把通信拆成了四块（同一份数据，按 kernel 名归类）：
+
+| 通信 | 每步时间 | 出现位置 | 之后怎么处理 |
+| --- | ---: | --- | --- |
+| 参数 AllGather | 185 ms（forward）+ 137 ms（backward） | 模块首次使用 / 反向再用 | #3 放大分桶、#5 一步内常驻（消除 backward 段） |
+| 持久参数回收 AllGather | 185 ms / 1038 次 | `optimizer.step()` 的 `_post_step` | #2 打包成每 (组, dtype, shard) 一次、#9 直接跳过 |
+| 梯度 ReduceScatter | 182 ms | backward 末尾 | #3 放大规约桶 |
+| 其余（AllReduce/小集合） | 约 20 ms | 裁剪范数、初始化 | 保持 |
+
+这四块是 §4.2 里四项优化的直接依据。
 
 ### 3.3 冻结预处理明细：VAE 是最大单块
 
@@ -190,7 +192,8 @@ Accelerate `1.12.0`、Transformers `5.19.0`、MCCL `2.11.4`。除让复现包在
 
 把相邻 kernel 之间的空隙按「当时正在执行的 CPU 算子」归因（阈值 0.2 ms，8 步合计）：
 `aten::linear` 派发 157.7 ms、`aten::slice` 104.4 ms、DS 反向后处理 88.2 ms、`aten::cat` 63.9 ms …
-优化后这一项已从约 900 ms 降到约 100 ms 量级，step 基本 GPU-bound。
+双机 trace 里这段空隙合计约 0.9 s（§3.4 的 span 与 kernel 之差），全部接受项生效后降到约 0.1 s 量级，
+step 基本 GPU-bound。
 
 ### 3.6 诊断工具：带 stack 的 trace（已可用）
 
