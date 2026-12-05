@@ -14,13 +14,13 @@ from .contract import OPENWAM_ZERO_ENGINES, canonical_sha, file_sha
 ENGINE_STAGES = dict(zip(OPENWAM_ZERO_ENGINES, (1, 2, 3)))
 CONTRACT = 'openwam_native_bf16_adamw_zero123_no_offload_v1'
 PHASE_CONTRACT = 'actual_Accelerate_backward_then_step_single_ranges_v1'
-BUCKET_ELEMENTS = 25_000_000
+BUCKET_ELEMENTS = 100_000_000
 PERSISTENCE_ELEMENTS = 100_000
 ZERO3_OVERRIDES = {
     'stage3_param_persistence_threshold': PERSISTENCE_ELEMENTS,
     'stage3_prefetch_bucket_size': BUCKET_ELEMENTS,
-    'stage3_max_live_parameters': 100_000_000,
-    'stage3_max_reuse_distance': 0,
+    'stage3_max_live_parameters': 6_000_000_000,
+    'stage3_max_reuse_distance': 1_000_000_000,
     'stage3_gather_16bit_weights_on_model_save': False,
 }
 
