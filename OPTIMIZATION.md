@@ -255,27 +255,35 @@ pre/post-backward hook（约 21 ms/步）和 GEMM/concat 的派发。
 3. 导出元信息写到 `trace_export_meta.json`（原因/耗时/是否含 chrome）；`atexit` 只保留一个
    “未导出”标记，并带 pid 判断（DataLoader 会 fork 出带同一 atexit 的子进程，避免误写）。
 
-**验证**：同参数重跑（compute 窗口 + `--with-stack`）在 **110.6 s** 内完成导出，写出
-**275 MB stacks + 120 KB key_averages**，`trace_export_meta.json` 记录
-`{"reason": "compute_window_done", "seconds": 110.6, "stacks": true}`。
+**验证**：
 
-> 注意：本栈偶发驱动级 SIGSEGV/SIGABRT（无 stack 的普通运行也会遇到，约占三分之一），
-> 与 stack 采样无关；复现失败时重跑即可。
+- 修复后重跑（trace8，compute 窗口 + `--with-stack`，`TRACE_CHROME=0`）：**110.6 s** 完成导出，
+  写出 **275 MB stacks + 120 KB key_averages**，`trace_export_meta.json` 记录
+  `{"reason": "compute_window_done", "seconds": 110.6, "stacks": true}`，**导出本身零错误**；
+  这次运行随后仍以退出码 1 结束，但根因是另一张卡（local rank 2）的偶发 SIGABRT，与 stack/导出无关。
+- 再跑一次（trace9，`TRACE_CHROME=1`）：文本产物同样正常写出（11:06–11:07），但 stack 粒度的
+  Chrome JSON 写到 **7.1 GB 仍未结束**（`.tmp`），导出期间另一张卡（local rank 1）又遇到一次
+  偶发 SIGSEGV（-11）把任务带走。结论：**stack 场景保持 `TRACE_CHROME=0`（默认）**——定位热点用
+  275 MB 的 stacks + key_averages 已经足够；GB 级时间线只在确实需要、且没有别的 rank 在跑时才开。
+
+> 注意：本栈偶发驱动级 SIGSEGV/SIGABRT（无 stack 的普通运行也多次遇到，约每三次一次），
+> 与 stack 采样无关；trace8/trace9 的收尾失败就是这类抖动，重跑即可。
 
 **顺带拿到的算子归因**（trace8 的 `group_by_stack_n=5`，compute 窗口，单步 self MUSA）：
 
-| kernel | 时间 | 归因（innermost → outer） |
+| kernel | 单步合计 | 归因（group_by_stack_n=5 里的一条 stack 组，innermost → outer） |
 | --- | ---: | --- |
+| `aten::mm` | 184.8 ms / 1218 次 | `<built-in linear> → linear.py:130 → backend_entry.py:284 linear_forward` |
+| bf16 `unary`（IdentityOp 类） | 68.6 ms / 4504 次 | 其中一组归因到 DS 逐参数梯度入桶 `stage3.py:1459 __add_grad_to_ipg_bucket`；其余是模型内 dtype 转换/拷贝 |
 | `CopyTranspose` | 40.4 ms / 189 次 | VAE `conv3d` 输入布局转换：`conv.py:699 _conv_forward → vae.py:28 forward` |
-| `CopyLastContiguous` | 每次 0.39 ms | VAE 因果卷积的 `F.pad`：`functional.py:5213 pad → vae.py:28 forward` |
-| bf16 `unary`（IdentityOp 类） | 每次 0.03 ms | DS 把每个参数的梯度加进 ipg bucket：`stage3.py:1459 __add_grad_to_ipg_bucket` |
-| `ReduceABC` / `ReduceColumnShfl` | 24.8 / 21.3 ms | DS 裁剪范数：`stage3.py:2196 get_grad_norm_direct` |
-| flash attn bwd | 每次 0.5 ms | `dit.py:45 flash_attention` / `mot_driver.py:125 _mixed_attention` |
-| GEMM | 合计约 185 ms | `linear.py:130 → backend_entry.py:284 linear_forward` |
+| `ReduceABC` / `ReduceColumnShfl` | 24.8 / 21.7 ms | `ReduceColumnShfl` 的一组归因到 DS 裁剪范数 `stage3.py:2196 get_grad_norm_direct` |
+| `CopyLastContiguous` | 单组 0.39 ms | VAE 因果卷积的 `F.pad`：`functional.py:5213 pad → vae.py:28 forward` |
+| flash attn bwd | 单组 0.47 / 0.55 ms | `dit.py:45 flash_attention` / `mot_driver.py:125 _mixed_attention` |
 
-结论：之前归到“VAE conv 122 ms / concat-transpose 130 ms / IdentityOp 69 ms”的热点，
-现在都能指到具体代码——**VAE 的 conv 布局转换与 F.pad 在冻结 VAE 内部**，
-**IdentityOp 类是 DeepSpeed 的梯度入桶拷贝**，都不属于 DiT 的算子融合空间。
+结论：之前只能笼统归到“VAE conv 122 ms / concat-transpose 130 ms / IdentityOp 69 ms”的热点，
+现在能指到具体代码——**VAE 的 conv 布局转换与 F.pad 都在冻结 VAE 内部**；
+**bf16 unary 里至少一组是 DeepSpeed 的梯度入桶拷贝**（其余仍待细分）。
+两者都不属于 DiT 的算子融合空间，这也解释了为什么记录 20 的 RMSNorm 融合能成为最后的有效一击。
 
 ---
 
