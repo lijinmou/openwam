@@ -14,8 +14,8 @@
 | 起点（开箱，2026-12-04） | P50 **3008.5 ms**（第二次开箱 2946.8 ms） |
 | 终点（全部已接受优化，2026-12-05） | P50 **1854.0 ms**，复测 **1866.9 ms** |
 | 相对提升 | **−38.4%**（GPU·秒/样本 0.3761 → 0.2318） |
-| 验收线 | 双机最慢 rank P50 **< 1900 ms/step** → **已达成**（两次连续运行均 < 1900） |
-| 优化记录 | 21 条：**8 条接受**（1–4、6、7、10、20）、**12 条拒绝**（5、8、9、11–19）、1 条基线（0） |
+| 验收线 | 双机最慢 rank P50 先 **< 1900 ms/step**（已达成），随后**提高到 < 1700 ms/step**（当前目标，尚差约 8%） |
+| 优化记录 | 24 条：**8 条接受**（1–4、6、7、10、20）、**15 条拒绝**（5、8、9、11–19、21–23）、1 条基线（0） |
 | 数值校验 | 接受记录 grad_norm 与开箱完全一致；loss 最大绝对差 ≤1.5e−4 |
 | 关键一击 | 记录 20：`RMSNorm` 改用 aten `rms_norm`，backward 888 → 740 ms（§4.4） |
 
@@ -28,8 +28,10 @@
 
 ### 1.1 目标与指标定义
 
-- **目标（当前验收线）**：双机 ZeRO-3 **真实 step** 的「最慢 rank」P50 **< 1900 ms/step**。
-  最初目标是 < 2000 ms（已达成），随后验收线提高到 1900 ms，本文件按新线继续推进。
+- **目标（当前验收线）**：双机 ZeRO-3 **真实 step** 的「最慢 rank」P50 **< 1700 ms/step**。
+  演进：< 2000 ms（已达成）→ < 1900 ms（已达成，1854.0/1866.9）→ **< 1700 ms（当前）**。
+  2026-12-05 13:20 用最终配置复测 P50 = **1832.2 ms**（4 步：1831.6/1829.8/1832.8/1910.2），
+  距新线还差约 132 ms（−7.2%）。
 - **指标定义**（与仓库 README 第 4、5 节一致）：
   - 取每个计时步 16 个 rank 中**最慢**的 `gpu_update_intervals_ms`；
   - 对 4 个计时步取**中位数**，即 P50（ms/step）；
@@ -417,6 +419,10 @@ Wan DiT 与 action backbone 的 `RMSNorm.forward` 是「cast→pow→mean→rsqr
 | 20 | 2026-12-05 | `OPENWAM_FUSED_RMSNORM=1` | 把 Wan DiT 与 action backbone 的 `RMSNorm` 改用 aten `rms_norm`，去掉每个 norm 的 6~7 个 elementwise kernel | 两个 `RMSNorm` 类的 `forward` 换成 `F.rms_norm(x, (d,), self.weight, self.eps)`；归一化与 weight 乘仍在 FP32，输出 dtype 不变 | **1854.0**（累计） | **−7.6 %**（对比同小时无 patch 的 2006.9） | grad_norm 与开箱完全一致；loss 最大绝对差 6.5e−5（相对 1.9e−5） | **接受**：backward 888→740 ms、forward 963→940 ms；微基准同输入下单次 norm 2.74→2.34 ms |
 | 20（复测） | 2026-12-05 | 同上 | — | 同配置第二次运行 | **1866.9** | −7.0 %（对比 2006.9） | grad_norm 完全一致；loss 最大绝对差 8.0e−5 | 两次连续运行均 < 1900 ms |
 
+| 21 | 2026-12-05 | `OPENWAM_CONTIG_MODULATE=1` | AdaLN 的 shift/scale 先转连续，再和 `[B,S,D]` 激活做逐元素乘加 | `pre_attn_at_layer_for_compile` 里 shift/scale 是 `chunk(...)`（可能再 `squeeze`）出来的非连续视图，`x*(1+scale)+shift` 因此走 muDNN 非连续路径；patch `modulate`，先对两个小张量 `.contiguous()` 再算 | 1859.7（同时段基线 1832.2，噪声 ±25） | 端到端未测出 | loss 最大差 7e−5（ROPE 同时生效，见下条） | **不纳入最终配置**：kernel 级 `launch_uncontig_kernel` 71.6→54.0 ms（−17.6 ms），小于单次运行噪声，无法用端到端 P50 证明 |
+| 22 | 2026-12-05 | `OPENWAM_ROPE_FP32=1` | RoPE 旋转从 fp64 complex 改为 fp32 complex | 去掉 q/k 的 fp64 上采样（bf16→fp64→complex128 乘→bf16），改 fp32 | 同上 | 端到端未测出 | loss 差 ≤1 bf16 ulp（微基准 maxdiff 0.03125） | **拒绝**：kernel 级 fp64 只有 10.5→0.6 ms（−10 ms），当前配置下 RoPE 已不是大头；为 10 ms 改精度不值得 |
+| 23 | 2026-12-05 | （未装开关） | VAE `conv3d` 改 channels_last_3d，期望省掉 NCDHW↔NHWC 转置 | 微基准：同一 conv3d 用 NCDHW 与 cl3d 各跑 20 次 | — | — | — | **拒绝**：NCDHW 0.07 ms vs cl3d 0.09 ms，且输出不是 cl3d（muDNN 内部照样转），比现状更慢 |
+
 > **P50 口径**：记录 1、2 是相对开箱的单项值；从记录 3 起为「叠加在该条之前所有已接受优化之上」的累计值，
 > 括号里给出对比基准。每条记录都对应一个环境变量开关，**默认（不设环境变量）行为与开箱完全一致**。
 > loss/grad_norm 偏差超过 1% 的改动必须回退到 main 并记录「拒绝」。
@@ -519,14 +525,15 @@ export OPENWAM_FUSED_RMSNORM=1                 # 记录 20
 
 ### 6.1 达成情况
 
-- **目标达成**：两次连续运行 1854.0 / 1866.9 ms 均 < 1900 ms，同小时无 patch 对照 2006.9 ms。
+- **1.9 s 线已达成**：两次连续运行 1854.0 / 1866.9 ms，同小时无 patch 对照 2006.9 ms。
+- **1.7 s 线未达成**：13:20 复测 1832.2 ms，还差约 132 ms。下一批候选见 §6.3。
 - 累计相对开箱 **−38.4%**（3008.5 → 1854.0）。分线看（记录是累计值，比例不可直接相加）：
   - 通信/ZeRO-3（记录 2、3、6）：把 P50 一路带到 **1985.7（−34.0%）**，是全部优化里最大的一段；
     其中记录 2（持久参数打包，单项 −10.2%）和记录 6（一步内参数复用，单项 −14.3%）最关键；
   - 预处理：记录 1（文本缓存）单项 **−10.4%**，记录 4（帧预处理）−2.5%，记录 7/10 在 ±2% 噪声内
     （1973.5 / 1919.1，复测 1968.3）；
   - 算子：记录 20（RMSNorm）在窗口 B 内 **−7.6%**，把 2006.9 压到 1854.0，是跨过 1.9 s 的决定性一步。
-- 台账共 21 条：**8 条接受、12 条拒绝、1 条基线**，全部保留在本文件里，被拒改动都回退到 main。
+- 台账共 24 条：**8 条接受、15 条拒绝、1 条基线**，全部保留在本文件里，被拒改动都回退到 main。
 
 ### 6.2 已用尽的空间
 
@@ -540,12 +547,15 @@ export OPENWAM_FUSED_RMSNORM=1                 # 记录 20
 
 ### 6.3 剩余空间与后续建议
 
-| 方向 | 体量 | 状态 |
+| 方向 | 体量（单步 self MUSA） | 状态 |
 | --- | ---: | --- |
-| RoPE 的 FP64 complex 乘（前反向） | 73 ms | 精度锁定，不能降到 f32 |
-| concat/transpose 类 copy kernel | 约 130 ms | 已定位：VAE `conv3d` 布局转换与 `F.pad`（§3.6），在冻结 VAE 内部 |
-| backward 的 bf16 `IdentityOp` | 69 ms | 已定位：DeepSpeed `__add_grad_to_ipg_bucket` 的逐参数入桶拷贝（§3.6） |
-| VAE conv 与其余 elementwise | 122 ms + | 需要算子级改动 |
+| **forward 起点的参数 AllGather 未与 VAE prepare 重叠** | 约 85 ms | VAE 编码（约 266 ms）不依赖 DiT 参数，把 gather 提前到 prepare 之前发起即可遮掩——**当前最大的一块可动空间** |
+| **DS 逐参数 `torch.cat`（gather `wait`）** | 27.3 ms / 2524 次 | 每个参数把 16 个分片 cat 起来；可改为对平坦缓冲做一次 `contiguous()`，待实现 |
+| **DS 逐参数 `torch.cat`（`reduce_scatter_coalesced`）** | 30.6 ms / 6324 次 | 梯度入桶时逐张量 flatten+cat，待评估 |
+| VAE `conv3d` 布局转置 `CopyTranspose` | 40.4 + 36.5 ms | 已定位；channels_last_3d 实测更慢（记录 23），需要 muDNN 层支持 |
+| VAE `F.pad` 与其余 elementwise | 约 18 + 122 ms | 冻结 VAE 内部 |
+| bf16 `unary`（含 DS 梯度入桶） | 68.6 ms / 4504 次 | 一组已定位到 `__add_grad_to_ipg_bucket`（§3.6），其余待细分 |
+| RoPE 的 fp64 complex 乘 | 10.5 ms | 已实测，非大头（记录 22） |
 | DeepSpeed 逐模块 pre/post-backward hook | 约 21 ms/步 | 框架内部 |
 
 **建议**：若要继续压时间，优先复制记录 20 的模式——找「复合算子 → aten 原生实现」的替换
