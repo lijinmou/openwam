@@ -232,17 +232,50 @@ Accelerate `1.12.0`、Transformers `5.19.0`、MCCL `2.11.4`。除让复现包在
 而 >3 ms 的大空隙只有 97 ms：当前 step 已基本 GPU-bound，剩余空隙主要来自 DeepSpeed 的逐模块
 pre/post-backward hook（约 21 ms/步）和 GEMM/concat 的派发。
 
-### 3.6 诊断边界：带 stack 的 trace 在本栈不可用
+### 3.6 带 stack 的 trace：从“不可用”到可用（已修复）
 
-为把 69 ms 的 bf16 `IdentityOp` 与 130 ms 的 concat/transpose 定位到具体 Python 行，尝试了
-`--with-stack` 的 trace（`--warmup 4 --measured 2 --no-record-shapes`）：
+**现象**：`--with-stack` 的 trace 在收尾时整次运行挂掉，只留下不完整的 trace 文件，
+其它 rank 在 `dist.barrier()` 报 `MUSA error: operation aborted`。
 
-- 进程在跑到计时步之前就失败：某个 rank 退出后其它 rank 在 `dist.barrier()` 报
-  `MUSA error: operation aborted`（host 侧栈采集放大了内存/句柄压力）；
-- 只留下约 940 MB 不完整 trace，已删除。
+**根因**（trace7 复现，证据齐全）：
 
-因此**算子级热点无法再往下定位**；剩余优化只能依赖已有的 kernel 名称/阶段数据，
-或在支持 stack 采样的机器上重做。
+1. 导出原本挂在 `atexit`——为了不把导出时间算进被采样步。但此时进程已进入**解释器退出阶段**，
+   MUSA/CUDA 分配器正在析构：launcher log 里 8 个 rank 在 10:34:50 同时打印 `AllocatorConfig`
+   警告，2 秒后 profile rank（rank 0）在 10:34:52 SIGSEGV。
+2. 带 stack 的 profiler 缓冲很大：profile rank 常驻 **33.1 GB**，其他 rank 只有 10–12 GB；
+   在这份缓冲上调用 `export_chrome_trace` 正好踩在分配器析构之后。
+3. 排除项：cgroup `oom_kill=0`、节点 2.2 TB 内存且空闲 960 GB → **不是内存打爆**；
+   所有步都已完成、时间点与收尾吻合 → **不是 dataloader 挂死**。
+
+**修复**（`tools/profile_trace.py`）：
+
+1. 在 profiler 窗口结束的那一刻（被采样的预热步末尾）就停 profiler 并导出，不再等进程退出；
+2. 先写体积小、定位最关键的文本产物（`openwam_stacks_r0.txt` + `key_averages(group_by_stack_n=5)`），
+   大体积 Chrome JSON 由 `TRACE_CHROME` 控制（stack 场景默认关，需要时再开）；
+3. 导出元信息写到 `trace_export_meta.json`（原因/耗时/是否含 chrome）；`atexit` 只保留一个
+   “未导出”标记，并带 pid 判断（DataLoader 会 fork 出带同一 atexit 的子进程，避免误写）。
+
+**验证**：同参数重跑（compute 窗口 + `--with-stack`）在 **110.6 s** 内完成导出，写出
+**275 MB stacks + 120 KB key_averages**，`trace_export_meta.json` 记录
+`{"reason": "compute_window_done", "seconds": 110.6, "stacks": true}`。
+
+> 注意：本栈偶发驱动级 SIGSEGV/SIGABRT（无 stack 的普通运行也会遇到，约占三分之一），
+> 与 stack 采样无关；复现失败时重跑即可。
+
+**顺带拿到的算子归因**（trace8 的 `group_by_stack_n=5`，compute 窗口，单步 self MUSA）：
+
+| kernel | 时间 | 归因（innermost → outer） |
+| --- | ---: | --- |
+| `CopyTranspose` | 40.4 ms / 189 次 | VAE `conv3d` 输入布局转换：`conv.py:699 _conv_forward → vae.py:28 forward` |
+| `CopyLastContiguous` | 每次 0.39 ms | VAE 因果卷积的 `F.pad`：`functional.py:5213 pad → vae.py:28 forward` |
+| bf16 `unary`（IdentityOp 类） | 每次 0.03 ms | DS 把每个参数的梯度加进 ipg bucket：`stage3.py:1459 __add_grad_to_ipg_bucket` |
+| `ReduceABC` / `ReduceColumnShfl` | 24.8 / 21.3 ms | DS 裁剪范数：`stage3.py:2196 get_grad_norm_direct` |
+| flash attn bwd | 每次 0.5 ms | `dit.py:45 flash_attention` / `mot_driver.py:125 _mixed_attention` |
+| GEMM | 合计约 185 ms | `linear.py:130 → backend_entry.py:284 linear_forward` |
+
+结论：之前归到“VAE conv 122 ms / concat-transpose 130 ms / IdentityOp 69 ms”的热点，
+现在都能指到具体代码——**VAE 的 conv 布局转换与 F.pad 在冻结 VAE 内部**，
+**IdentityOp 类是 DeepSpeed 的梯度入桶拷贝**，都不属于 DiT 的算子融合空间。
 
 ---
 
@@ -472,13 +505,14 @@ export OPENWAM_FUSED_RMSNORM=1                 # 记录 20
 | 方向 | 体量 | 状态 |
 | --- | ---: | --- |
 | RoPE 的 FP64 complex 乘（前反向） | 73 ms | 精度锁定，不能降到 f32 |
-| concat/transpose 类 copy kernel | 约 130 ms | 无法定位到具体 Python 行（§3.6） |
-| backward 的 bf16 `IdentityOp` | 69 ms | 同上 |
+| concat/transpose 类 copy kernel | 约 130 ms | 已定位：VAE `conv3d` 布局转换与 `F.pad`（§3.6），在冻结 VAE 内部 |
+| backward 的 bf16 `IdentityOp` | 69 ms | 已定位：DeepSpeed `__add_grad_to_ipg_bucket` 的逐参数入桶拷贝（§3.6） |
 | VAE conv 与其余 elementwise | 122 ms + | 需要算子级改动 |
 | DeepSpeed 逐模块 pre/post-backward hook | 约 21 ms/步 | 框架内部 |
 
 **建议**：若要继续压时间，优先复制记录 20 的模式——找「复合算子 → aten 原生实现」的替换
 （其它 norm/激活链、`torch.cat` 合并），而不是继续调环境变量；判定口径保持「同一小时背靠背 + 多次运行」。
+带 stack 的 trace 现在可用了（§3.6），后续定位新热点不必再靠猜。
 
 ### 6.4 判定口径
 
