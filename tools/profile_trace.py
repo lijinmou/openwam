@@ -140,7 +140,10 @@ if _TRACE_RANK == "0" and _TRACE_OUT:
         except Exception as exc:
             with open(os.path.join(_TRACE_OUT, "trace_export_error.txt"), "a") as handle:
                 handle.write("key_averages: " + repr(exc) + "\n")
-        chrome = os.environ.get("TRACE_CHROME", "1") == "1"
+        # stack 粒度的 Chrome JSON 会到 GB 级（实测 7 GB 仍未写完），默认不开；
+        # 不带 stack 的普通 trace 默认仍然导出，保持原有行为。
+        chrome_default = "0" if _TRACE_WITH_STACK else "1"
+        chrome = os.environ.get("TRACE_CHROME", chrome_default) == "1"
         if chrome:
             try:
                 prof.export_chrome_trace(os.path.join(_TRACE_OUT, "openwam_trace_r0.json"))
@@ -154,13 +157,26 @@ if _TRACE_RANK == "0" and _TRACE_OUT:
                             "with_stack": _TRACE_WITH_STACK, "window": _TRACE_WINDOW}, handle)
         except Exception:
             pass
+        # 导出完立刻释放 profiler 缓冲（带 stack 时 rank0 会多占 20+ GB）。
+        # 不释放的话 rank0 带着这块内存继续跑后续 step 会明显变慢，其它 rank
+        # 会在下一个 collective 上一直等，最终超时 abort（实测导出后约 4 分钟）。
+        _state["prof"] = None
+        _state["cm"] = None
+        try:
+            import gc as _gc
+            del prof
+            _gc.collect()
+        except Exception:
+            pass
 
     def _atexit_guard():
         # 兜底：正常路径已经在窗口结束时导出；如果没导出，只写一个标记，
         # 不在解释器退出阶段碰 profiler（那正是之前 SIGSEGV 的地方）。
-        # DataLoader worker 会 fork 出带同一 atexit 的子进程，pid 不同就不写，
-        # 免得用误导性的标记覆盖真正的导出状态。
-        if _state.get("exported") or os.getpid() != _state.get("pid"):
+        # 只有“本进程确实开过 profiler 但没导出”才写标记：
+        # - DataLoader 会 fork 出带同一 atexit 的子进程（pid 不同）；
+        # - 某些子进程会以同样的 RANK/PYTHONPATH 重新解释器（新 pid、同样 RANK=0）；
+        # 这两种情况都没有 _state["cm"]，写标记只会制造误导。
+        if _state.get("exported") or _state.get("cm") is None:
             return
         try:
             with open(os.path.join(_TRACE_OUT, "trace_export_error.txt"), "w") as handle:

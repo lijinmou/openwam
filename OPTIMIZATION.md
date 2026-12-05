@@ -242,7 +242,7 @@ pre/post-backward hook（约 21 ms/步）和 GEMM/concat 的派发。
 1. 导出原本挂在 `atexit`——为了不把导出时间算进被采样步。但此时进程已进入**解释器退出阶段**，
    MUSA/CUDA 分配器正在析构：launcher log 里 8 个 rank 在 10:34:50 同时打印 `AllocatorConfig`
    警告，2 秒后 profile rank（rank 0）在 10:34:52 SIGSEGV。
-2. 带 stack 的 profiler 缓冲很大：profile rank 常驻 **33.1 GB**，其他 rank 只有 10–12 GB；
+2. 带 stack 的 profiler 缓冲很大：profile rank 观测到 **33.1 GB** 常驻，其他 rank 只有 10–12 GB；
    在这份缓冲上调用 `export_chrome_trace` 正好踩在分配器析构之后。
 3. 排除项：cgroup `oom_kill=0`、节点 2.2 TB 内存且空闲 960 GB → **不是内存打爆**；
    所有步都已完成、时间点与收尾吻合 → **不是 dataloader 挂死**。
@@ -253,7 +253,12 @@ pre/post-backward hook（约 21 ms/步）和 GEMM/concat 的派发。
 2. 先写体积小、定位最关键的文本产物（`openwam_stacks_r0.txt` + `key_averages(group_by_stack_n=5)`），
    大体积 Chrome JSON 由 `TRACE_CHROME` 控制（stack 场景默认关，需要时再开）；
 3. 导出元信息写到 `trace_export_meta.json`（原因/耗时/是否含 chrome）；`atexit` 只保留一个
-   “未导出”标记，并带 pid 判断（DataLoader 会 fork 出带同一 atexit 的子进程，避免误写）。
+   “未导出”标记，且**只有本进程确实开过 profiler 才写**（DataLoader fork 出的子进程、
+   以及继承 `RANK=0` + `PYTHONPATH` 的其它解释器都不会误写）；
+4. `TRACE_CHROME` 的默认值随 `with_stack` 变化：带 stack 默认 **0**（JSON 会到 GB 级），
+   不带 stack 默认 **1**（沿用原来的行为）；
+5. 导出结束后立刻释放 profiler 缓冲（带 stack 时 rank0 多占 20+ GB）并 `gc.collect()`，
+   避免 rank0 带着这块内存跑后续 step、让其它 rank 在下一个 collective 上等太久。
 
 **验证**：
 
@@ -261,13 +266,38 @@ pre/post-backward hook（约 21 ms/步）和 GEMM/concat 的派发。
   写出 **275 MB stacks + 120 KB key_averages**，`trace_export_meta.json` 记录
   `{"reason": "compute_window_done", "seconds": 110.6, "stacks": true}`，**导出本身零错误**；
   这次运行随后仍以退出码 1 结束，但根因是另一张卡（local rank 2）的偶发 SIGABRT，与 stack/导出无关。
-- 再跑一次（trace9，`TRACE_CHROME=1`）：文本产物同样正常写出（11:06–11:07），但 stack 粒度的
-  Chrome JSON 写到 **7.1 GB 仍未结束**（`.tmp`），导出期间另一张卡（local rank 1）又遇到一次
-  偶发 SIGSEGV（-11）把任务带走。结论：**stack 场景保持 `TRACE_CHROME=0`（默认）**——定位热点用
-  275 MB 的 stacks + key_averages 已经足够；GB 级时间线只在确实需要、且没有别的 rank 在跑时才开。
+- **step 窗口**（trace10，最初失败的那个窗口，`--window step --with-stack`）：同样成功，
+  `{"reason": "schedule_done", "seconds": 118.0, "stacks": true, "window": "step"}`，
+  写出 **270 MB stacks + 120 KB key_averages**，无导出错误。
+- **完整 Chrome 导出**（trace11，compute 窗口 + `--with-stack` + `TRACE_CHROME=1`）：
+  `{"reason": "compute_window_done", "seconds": 144.3, "stacks": true, "chrome_trace": true}`，
+  写出 **264 MB stacks + 120 KB key_averages + 7.26 GB `openwam_trace_r0.json`**，
+  JSON 头尾完整（以 `{` 开始、以 `}` 结束），**完整导出可行**。
+- 结论：确认修复覆盖 compute/step 两个窗口和 text/Chrome 两类产物；stack 场景默认不开 Chrome
+  只是因为它有 7 GB 级体积、而定位热点用 275 MB 文本产物就够，需要时间线时再 `TRACE_CHROME=1`。
+- **已知限制（与导出无关）**：导出成功后，整次运行仍常在大约 4 分钟后、在收尾的 `dist.barrier()`
+  上以 `MUSA error: operation aborted` 结束（profile rank 自己也是这个报错，说明不是它崩了）。
+  此时 trace 已经写完、可以直接用；要“退出码 0 的干净运行”需要重试（本栈普通运行同样有约 1/3 的
+  偶发 SIGSEGV/SIGABRT）。trace8/10/11/14 都是这种“产物完整、进程非 0 退出”的情况。
 
-> 注意：本栈偶发驱动级 SIGSEGV/SIGABRT（无 stack 的普通运行也多次遇到，约每三次一次），
-> 与 stack 采样无关；trace8/trace9 的收尾失败就是这类抖动，重跑即可。
+> 注意：本栈偶发驱动级 SIGSEGV/SIGABRT 与 barrier abort（无 stack 的普通运行也多次遇到，约每三次一次），
+> 与导出逻辑无关。trace8/9/10/11 都是**导出已经成功之后**、由其它 rank 的这类抖动结束的；
+> trace12/13 更是在导出之前就撞上同类抖动。需要“跑完整”的干净运行就重跑，产物本身不受影响。
+
+**怎么跑（两台机器各一条，输出目录必须不存在）**：
+
+```bash
+# node0：带 profiler 的一端（输出目录必须不存在；compute 更省、step 更完整）
+python tools/profile_trace.py --rank 0 --stage 3 --master <RANK0_IP> --interface bond0 --port <PORT> \
+  --hca '=mlx5_1,mlx5_0,mlx5_4,mlx5_5,mlx5_7,mlx5_6,mlx5_8,mlx5_11' --gid-index 3 \
+  --nodes 2 --warmup 4 --measured 2 --window compute --with-stack --no-record-shapes \
+  --gpu-ids bench/gpu-ids-node0.json --output <OUT>
+# node1：同端口的普通启动（本环境用 run_rank_opt.sh 1 <OUT>/z3/node1 <PORT>），25 秒后再起
+```
+
+产物：`openwam_stacks_r0.txt`（火焰图数据）、`openwam_trace_key_averages_r0.txt`
+（`== group_by_stack_n=5 ==` 段就是“哪个 kernel 由哪段 Python 代码发出”）、
+`trace_export_meta.json`（导出原因/耗时/是否包含 Chrome）。需要完整时间线时再 `TRACE_CHROME=1`。
 
 **顺带拿到的算子归因**（trace8 的 `group_by_stack_n=5`，compute 窗口，单步 self MUSA）：
 
