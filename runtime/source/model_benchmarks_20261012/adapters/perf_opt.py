@@ -22,6 +22,7 @@ ROPE_FP32 = "OPENWAM_ROPE_FP32"
 NO_ATTN_CKPT = "OPENWAM_NO_ATTN_CKPT"
 SINGLE_ALLGATHER = "OPENWAM_ZERO3_SINGLE_ALLGATHER"
 SKIP_AVAILABLE_GATHER = "OPENWAM_ZERO3_SKIP_AVAILABLE_GATHER"
+FUSED_MODULATE = "OPENWAM_FUSED_MODULATE"
 
 
 def _on(name):
@@ -259,6 +260,7 @@ def install_contig_modulate(model):
     are unchanged.
     """
     import sys
+    import torch
     dit = _find_module("wan.models.dit")
     if dit is None or getattr(dit, "modulate", None) is None:
         print("OPENWAM_CONTIG_MODULATE skipped: dit module not found", flush=True)
@@ -267,12 +269,17 @@ def install_contig_modulate(model):
         return
 
     original = dit.modulate
+    fused = _on(FUSED_MODULATE)
 
     def modulate(x, shift, scale):
         if not shift.is_contiguous():
             shift = shift.contiguous()
         if not scale.is_contiguous():
             scale = scale.contiguous()
+        if fused:
+            # ``x * (1 + scale) + shift`` costs two full passes over the
+            # [B, S, D] activation; addcmul writes it in one kernel.
+            return torch.addcmul(shift, x, 1 + scale)
         return original(x, shift, scale)
 
     targets = [dit]
