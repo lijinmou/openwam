@@ -16,7 +16,7 @@
 - **E. 算子与精度**：R17 RoPE fp32 · R18 addcmul · R19 关 attention checkpoint · R20 channels_last_3d
 - **F. 切分与拷贝**：R21 VAE 切分档位 · R22 foreach 拷贝
 - **G. 早期评估**：R23 AdaLN 连续化首评（后被接受）
-- **H. 算子替换**：R24 deep_gemm / cublaslt / mate / flash_attn_3 / apex
+- **H. 算子替换**：R24 deep_gemm / cublaslt / mate / flash_attn_3 / apex · R27 mate/muDNN 融合算子
 - **I. 梯度归约布局**：R25 用 all_reduce 换掉 cat · R26 放大预取桶
 
 ## A. 通信
@@ -274,6 +274,36 @@
   变体正好落在两次对照之间，没有可分辨的效应。
 - **根因**：预取与计算重叠，桶大小只改变调用次数而不改变关键路径；
   真要测需在更稳定的窗口重跑（连续 3 次对照差 < 2× 噪声）。
+
+### R27 mate / muDNN 的融合算子替换（2026-12-05）
+
+- **想法**：直接调用厂商库里的融合算子，把 AdaLN（norm+scale/shift+gate 残差）与 RoPE 合成一个 kernel。
+- **发现**：`mate.norm` 确实提供了一整套 DiT 融合算子：
+
+| 算子 | 是否能用于本训练 |
+| --- | --- |
+| `fused_dit_gate_residual_layernorm_scale_shift(input, residual, gate, scale, shift)` | ❌ 语义不符 |
+| `fused_dit_gate_residual_layernorm_gamma_beta` / `fused_dit_residual_layernorm_scale_shift` | ❌ 同上 |
+| `fused_qk_rmsnorm_rope(qkv, q_w, k_w, *, ppf, pph, ppw, ...)` | ❌ 只有前向 |
+| `fused_add_rmsnorm` / `rmsnorm` / `fused_rmsnorm_silu` | ❌ 只有前向 |
+| muDNN 的 `Concat`/`Binary`/`Unary` | ❌ 只有 C++ 接口，Python 侧只暴露 aten |
+
+- **实测 1（形状是对口的）**：`fused_dit_gate_residual_layernorm_scale_shift` 要求
+  `input [batch, rows, 3072]`（正是本模型 hidden size），并且接受从 `[B,S,6,D]` 切出来的
+  gate/scale/shift 分片（row stride = 6×3072），返回 `(residual_out, norm_out)` ——
+  和本模型的 AdaLN 结构一一对应。
+- **实测 2（语义不对）**：读它的 tilelang 源码，归一化是
+  `mean = sum_x/hidden; variance = sum_sq/hidden − mean²; (x−mean)·inv_std`，
+  即 **LayerNorm**；Wan2.2 DiT 用的是 **RMSNorm**（不减均值）。实测相对误差：
+  `LN·(1+scale)+shift` = 3.6e−3，`RMS·(1+scale)+shift` = 8.3e−3，
+  残差项本身的 bf16 噪声底 1.9e−3 —— 它算的是 LN，换上去等于改模型数学。
+- **实测 3（没有反向）**：`mate.norm` 全部是推理 kernel（该模块里唯一的反向是 `mate.fmha_backward`，
+  属注意力）。训练要用必须自己写 backward，超出「env 开关 + 可 A/B」的范围。
+- **实测 4（量级也不够）**：`mate.norm.rmsnorm` 前向 0.250 ms vs aten `F.rms_norm` 0.305 ms（−18%），
+  每步 60 次 ≈ **3.3 ms**，低于噪声门槛。
+- **根因**：厂商融合算子是「推理 + LayerNorm 系 DiT」的设计；本模型是「训练 + RMSNorm」，
+  两者都不匹配，且没有可用的反向。
+- **何时可翻案**：mate 提供 RMSNorm 版 DiT 融合算子并带 backward；或 muDNN 开放 Python 侧融合接口。
 
 ## 这些结论在什么情况下需要重看
 
