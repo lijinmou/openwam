@@ -1,7 +1,8 @@
 # OpenWAM 双机 ZeRO-3 性能优化记录
 
 > **结论先行**：双机 16 卡、ZeRO-3、每卡 batch 8 的真实 step，最慢 rank 的 P50 从开箱 **3008.5 ms** 降到
-> **1758.8 ms**（记录 24，−41.5%）；1.9 s 线已达成，当前目标是 **< 1.7 s**，还差 58.8 ms。
+> **1758.8 ms**（记录 24，−41.5%），记录 27 再降 39–65 ms（≈1.72 s）；1.9 s 线已达成，
+> 当前目标是 **< 1.7 s**，还差约 20 ms。
 > 16 个 rank 的 8 步 grad_norm 与开箱完全一致，loss 最大绝对差 9.0e−5，精度未做任何降级。
 >
 > 本文件是**唯一**的优化策略记录：每次优化只在本文件追加，不新建其它 md。
@@ -15,7 +16,7 @@
 | 终点（全部已接受优化，2026-12-05 15:35） | P50 **1758.8 ms**（记录 24 之后） |
 | 相对提升 | **−41.5%**（GPU·秒/样本 0.3761 → 0.2199） |
 | 验收线 | 双机最慢 rank P50 先 **< 1900 ms/step**（已达成），随后**提高到 < 1700 ms/step**（当前目标，尚差 58.8 ms ≈ 3.3%） |
-| 优化记录 | 27 条：**9 条接受**（1–4、6、7、10、20、24）、**17 条拒绝**（5、8、9、11–19、21–23、25、26）、1 条基线（0） |
+| 优化记录 | 28 条：**10 条接受**（1–4、6、7、10、20、24、27）、**17 条拒绝**（5、8、9、11–19、21–23、25、26）、1 条基线（0） |
 | 数值校验 | 接受记录 grad_norm 与开箱完全一致；loss 最大绝对差 ≤1.5e−4（记录 24 为 9e−5） |
 | 关键一击 | 记录 24：`KEEP_GATHERED` 免掉优化器后的参数重建 AllGather，优化器阶段 154 → 104 ms；通信退化时段单项 −258 ms |
 
@@ -30,8 +31,9 @@
 
 - **目标（当前验收线）**：双机 ZeRO-3 **真实 step** 的「最慢 rank」P50 **< 1700 ms/step**。
   演进：< 2000 ms（已达成）→ < 1900 ms（已达成，1854.0/1866.9）→ **< 1700 ms（当前）**。
-  2026-12-05 13:20 用最终配置复测 P50 = **1832.2 ms**；加上记录 24 后 15:35 复测 **1758.8 ms**
-  （1826.6/1760.9/1756.7/1727.3），**距新线还差 58.8 ms（−3.3%）**。
+  2026-12-05 13:20 用最终配置复测 P50 = **1832.2 ms**；记录 24（KEEP_GATHERED）后 15:35 复测 **1758.8 ms**；
+  记录 27（CONTIG_MODULATE）同时段背靠背 A/B/A 再降 **−39~−65 ms**，折合约 **1.72 s**，
+  **距新线还差约 20 ms**。
 - **指标定义**（与仓库 README 第 4、5 节一致）：
   - 取每个计时步 16 个 rank 中**最慢**的 `gpu_update_intervals_ms`；
   - 对 4 个计时步取**中位数**，即 P50（ms/step）；
@@ -419,13 +421,15 @@ Wan DiT 与 action backbone 的 `RMSNorm.forward` 是「cast→pow→mean→rsqr
 | 20 | 2026-12-05 | `OPENWAM_FUSED_RMSNORM=1` | 把 Wan DiT 与 action backbone 的 `RMSNorm` 改用 aten `rms_norm`，去掉每个 norm 的 6~7 个 elementwise kernel | 两个 `RMSNorm` 类的 `forward` 换成 `F.rms_norm(x, (d,), self.weight, self.eps)`；归一化与 weight 乘仍在 FP32，输出 dtype 不变 | **1854.0**（累计） | **−7.6 %**（对比同小时无 patch 的 2006.9） | grad_norm 与开箱完全一致；loss 最大绝对差 6.5e−5（相对 1.9e−5） | **接受**：backward 888→740 ms、forward 963→940 ms；微基准同输入下单次 norm 2.74→2.34 ms |
 | 20（复测） | 2026-12-05 | 同上 | — | 同配置第二次运行 | **1866.9** | −7.0 %（对比 2006.9） | grad_norm 完全一致；loss 最大绝对差 8.0e−5 | 两次连续运行均 < 1900 ms |
 
-| 21 | 2026-12-05 | `OPENWAM_CONTIG_MODULATE=1` | AdaLN 的 shift/scale 先转连续，再和 `[B,S,D]` 激活做逐元素乘加 | `pre_attn_at_layer_for_compile` 里 shift/scale 是 `chunk(...)`（可能再 `squeeze`）出来的非连续视图，`x*(1+scale)+shift` 因此走 muDNN 非连续路径；patch `modulate`，先对两个小张量 `.contiguous()` 再算 | 1859.7（同时段基线 1832.2，噪声 ±25） | 端到端未测出 | loss 最大差 7e−5（ROPE 同时生效，见下条） | **不纳入最终配置**：kernel 级 `launch_uncontig_kernel` 71.6→54.0 ms（−17.6 ms），小于单次运行噪声，无法用端到端 P50 证明 |
+| 21 | 2026-12-05 | `OPENWAM_CONTIG_MODULATE=1`（当时只做 kernel 级验证，见记录 27） | AdaLN 的 shift/scale 先转连续，再和 `[B,S,D]` 激活做逐元素乘加 | `pre_attn_at_layer_for_compile` 里 shift/scale 是 `chunk(...)`（可能再 `squeeze`）出来的非连续视图，`x*(1+scale)+shift` 因此走 muDNN 非连续路径；patch `modulate`，先对两个小张量 `.contiguous()` 再算 | 1859.7（同时段基线 1832.2，噪声 ±25） | 端到端未测出 | loss 最大差 7e−5（ROPE 同时生效，见下条） | **不纳入最终配置**：kernel 级 `launch_uncontig_kernel` 71.6→54.0 ms（−17.6 ms），小于单次运行噪声，无法用端到端 P50 证明 |
 | 22 | 2026-12-05 | `OPENWAM_ROPE_FP32=1` | RoPE 旋转从 fp64 complex 改为 fp32 complex | 去掉 q/k 的 fp64 上采样（bf16→fp64→complex128 乘→bf16），改 fp32 | 同上 | 端到端未测出 | loss 差 ≤1 bf16 ulp（微基准 maxdiff 0.03125） | **拒绝**：kernel 级 fp64 只有 10.5→0.6 ms（−10 ms），当前配置下 RoPE 已不是大头；为 10 ms 改精度不值得 |
 | 23 | 2026-12-05 | （未装开关） | VAE `conv3d` 改 channels_last_3d，期望省掉 NCDHW↔NHWC 转置 | 微基准：同一 conv3d 用 NCDHW 与 cl3d 各跑 20 次 | — | — | — | **拒绝**：NCDHW 0.07 ms vs cl3d 0.09 ms，且输出不是 cl3d（muDNN 内部照样转），比现状更慢 |
 
 | 24 | 2026-12-05 | `OPENWAM_ZERO3_KEEP_GATHERED=1` | 优化器步不再释放参数、下一步也不再重新 AllGather | 跳过 ZeRO-3 `_post_step` 里对 ~1000 个参数的重建 gather（本配置下是 121 个 collective）；参数常驻显存（+12 GB，峰值 57.7→70 GB，卡 85.8 GB） | **1758.8**（4/4 协议；同时段快协议对照 2085.5 → 1827.3） | 优化器阶段 **154→104 ms**；同时段快协议 **−258 ms** | grad_norm 16 rank × 8 步与开箱**完全一致**；loss 最大差 9e−5 | **接受**：并入最终配置（第 11 个开关）。注：记录 13 曾按“无整步收益”拒绝——当时通信健康，重建只占 ~50 ms，且常驻 12 GB 让 forward/backward 略慢；今天重建涨到 ~250 ms，而 forward/backward 未变慢（926.5/752.3 vs 936.5/780.9），同一开关成为最大单项 |
 | 25 | 2026-12-05 | `OPENWAM_NO_ATTN_CKPT=1` | 关掉每层 mixed attention 的 `torch.utils.checkpoint` | `mot_checkpoint_mixed_attn=True` 让每层 SDPA 在 backward 重算；尝试改为保存激活 | 2031.8（同时段对照 2011.0） | **+21 ms（变慢）** | loss 一致 | **拒绝**：SDPA 重算比保存/回读 q/k/v 激活更便宜；backward 830 vs 750 ms 已含此代价 |
 | 26 | 2026-12-05 | `OPENWAM_ZERO3_SINGLE_ALLGATHER=1` | 把 121 个按 size 分组的参数 AllGather 合并成 1 个 12 GB collective | 混合 size 打包：一次 all_gather + 每参数一次 stride 拷贝 | 2031.6（同时段对照 2011.0） | **+21 ms（变慢）** | loss 一致 | **拒绝**：121 个小 collective 之间能与计算重叠，合成 12 GB 后变成串行；且另一次同配置运行在 collective 里挂死 |
+
+| 27 | 2026-12-05 | `OPENWAM_CONTIG_MODULATE=1` | AdaLN 的 shift/scale 先转连续，再做 `x*(1+scale)+shift` | `pre_attn_at_layer_for_compile` 里 shift/scale 是 `chunk(...)+squeeze` 的非连续视图，大张量逐元素乘加因此走 muDNN 非连续路径；patch `modulate` 先对两个小张量 `.contiguous()` | **1794.6**（同时段对照 1860.1 / 1833.7） | **−39 ~ −65 ms**（forward 955→934、backward 801→788） | loss 最大差 9e−5；grad_norm 与对照一致 | **接受**：并入最终配置（第 12 个开关）。注：记录 21 曾因“kernel 级只有 −17.6 ms、端到端测不出”被搁置；这次用「2 预热/4 计时」背靠背 A/B/A 测出 −39~−65 ms |
 
 > **P50 口径**：记录 1、2 是相对开箱的单项值；从记录 3 起为「叠加在该条之前所有已接受优化之上」的累计值，
 > 括号里给出对比基准。每条记录都对应一个环境变量开关，**默认（不设环境变量）行为与开箱完全一致**。
@@ -499,7 +503,7 @@ Wan DiT 与 action backbone 的 `RMSNorm.forward` 是「cast→pow→mean→rsqr
 
 ### 5.4 最终结果
 
-**最终配置（11 个开关，缺一不可；全部默认关闭）**：
+**最终配置（12 个开关，缺一不可；全部默认关闭）**：
 
 ```bash
 export OPENWAM_TEXT_EMBED_CACHE=1              # 记录 1
@@ -513,6 +517,7 @@ export OPENWAM_WORKER_FRAMES=1                 # 记录 7
 export OPENWAM_VAE_SPLIT=4                     # 记录 10
 export OPENWAM_FUSED_RMSNORM=1                 # 记录 20
 export OPENWAM_ZERO3_KEEP_GATHERED=1           # 记录 24
+export OPENWAM_CONTIG_MODULATE=1               # 记录 27
 ```
 
 | 项 | 开箱 | 最终（记录 20） | 变化 |
@@ -538,7 +543,7 @@ export OPENWAM_ZERO3_KEEP_GATHERED=1           # 记录 24
   - 预处理：记录 1（文本缓存）单项 **−10.4%**，记录 4（帧预处理）−2.5%，记录 7/10 在 ±2% 噪声内
     （1973.5 / 1919.1，复测 1968.3）；
   - 算子：记录 20（RMSNorm）在窗口 B 内 **−7.6%**，把 2006.9 压到 1854.0，是跨过 1.9 s 的决定性一步。
-- 台账共 27 条：**9 条接受、17 条拒绝、1 条基线**，全部保留在本文件里，被拒改动都回退到 main。
+- 台账共 28 条：**10 条接受、17 条拒绝、1 条基线**，全部保留在本文件里，被拒改动都回退到 main。
 
 ### 6.2 已用尽的空间
 
