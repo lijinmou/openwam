@@ -16,6 +16,7 @@ FAST_VIDEO_PREPROCESS = "OPENWAM_FAST_VIDEO_PREPROCESS"
 VAE_SPLIT = "OPENWAM_VAE_SPLIT"
 KEEP_GATHERED = "OPENWAM_ZERO3_KEEP_GATHERED"
 POST_DIVIDE = "OPENWAM_ZERO3_POST_DIVIDE"
+FOREACH_NORM = "OPENWAM_ZERO3_FOREACH_NORM"
 VAE_GRAPH = "OPENWAM_VAE_GRAPH"
 FUSED_RMSNORM = "OPENWAM_FUSED_RMSNORM"
 CONTIG_MODULATE = "OPENWAM_CONTIG_MODULATE"
@@ -387,6 +388,49 @@ def install_no_attn_ckpt(model):
         print("OPENWAM_NO_ATTN_CKPT skipped: driver not found", flush=True)
 
 
+def install_zero3_foreach_norm():
+    """Clip-norm: one batched L2-norm instead of ~1650 single-tensor norms.
+
+    ``DeepSpeedZeroOptimizer_Stage3.get_grad_norm_direct`` loops over every
+    gradient and calls ``tensor.norm(2)``, i.e. ~1650 tiny reduction kernels
+    (36 ms of the step).  ``torch._foreach_norm`` issues one multi-tensor call
+    and returns the same per-tensor L2 values, so the downstream stack/pow/sum
+    and the reported norm are unchanged in form.
+    """
+    try:
+        import inspect
+        import re
+        import torch
+        from deepspeed.runtime.zero import stage3
+    except Exception:
+        return
+    if getattr(stage3.DeepSpeedZeroOptimizer_Stage3, '_openwam_foreach_norm', False):
+        return
+    source = inspect.getsource(stage3.DeepSpeedZeroOptimizer_Stage3.get_grad_norm_direct)
+    pattern = re.compile(
+        r"grad_norms = \[\]\n"
+        r"(?P<indent>[ ]+)for g, p in zip\(gradients, params\):\n"
+        r"(?:.*\n)*?"
+        r"[ ]+grad_norms\.append\(g\.to\(get_accelerator\(\)\.device_name\(\), non_blocking=True\)"
+        r"\.(?:double\(\)\.)?norm\(2\)\)\n")
+    match = pattern.search(source)
+    if match is None:
+        print("OPENWAM_ZERO3_FOREACH_NORM skipped: pattern not found", flush=True)
+        return
+    indent = match.group('indent')
+    replacement = (
+        "grad_norms = []\n"
+        f"{indent}selected = [g for g, p in zip(gradients, params)"
+        " if is_model_parallel_parameter(p) or (self.model_parallel_rank == 0)]\n"
+        f"{indent}if selected:\n"
+        f"{indent}    grad_norms = list(torch._foreach_norm(selected, 2.0))\n")
+    patched_source = source[:match.start()] + replacement + source[match.end():]
+    namespace = dict(stage3.__dict__)
+    exec(compile(patched_source, '<openwam_foreach_norm>', 'exec'), namespace)
+    stage3.DeepSpeedZeroOptimizer_Stage3.get_grad_norm_direct = namespace['get_grad_norm_direct']
+    stage3.DeepSpeedZeroOptimizer_Stage3._openwam_foreach_norm = True
+
+
 def install_zero3_post_divide():
     """Divide the reduced partition instead of the 12 GB reduce-scatter input.
 
@@ -645,6 +689,9 @@ def install_perf_options(model=None):
         install_zero3_keep_gathered()
     if _on(POST_DIVIDE, default=True):
         install_zero3_post_divide()
+    if _on(FOREACH_NORM, default=True):
+        install_zero3_foreach_norm()
+        print("OPENWAM_ZERO3_FOREACH_NORM patched", flush=True)
         print("OPENWAM_ZERO3_POST_DIVIDE patched", flush=True)
     if _on(VAE_GRAPH):
         install_vae_graph()
