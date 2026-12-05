@@ -616,7 +616,12 @@ export OPENWAM_CONTIG_MODULATE=1               # 记录 27
 | `reduce_scatter_coalesced` 逐张量 cat | 36 ms / 6324 次 | 每个 rank 要按参数顺序拼 395 段，是真正的 gather；合并成一次 reduce_scatter 会改变分片语义 |
 | AllGather（预取） | 67 ms / 56 次 | 已由预取与计算重叠；关掉预取反而 +182 ms（记录 32） |
 | AdaLN 逐元素链 | 34 ms / 60 次 | 30 层 × 3 个 [B,S,D] 张量的 add/mul，理论下限约 14 ms；`addcmul` 反而更慢（记录 30） |
+| AdaLN 的 `mod + time_modulation` | 33.7 ms / 60 次 | 每层要物化一个 **[B,S,6,D] = 920 MB** 的调制张量（每步 27.6 GB）；拆成 6 个 [B,S,D] 分别加总量不变（900 vs 920 MB），没有可省 |
 | VAE conv 布局转置 | 37 ms | muDNN 内部 NCDHW↔NHWC；cl3d 实测更慢（记录 23） |
+
+算子替换调研（记录 34）也确认没有「白拿」的加速：大 GEMM 上 `deep_gemm.bf16_gemm_nt` 3.67 ms、
+`cublaslt_gemm_nt` 3.63 ms、muDNN F.linear 3.77 ms，差距在噪声内；`mate` 只有 varlen/kvcache 注意力；
+SDPA 已经走 flash_musa；apex FusedAdam 在 fp32-master 场景没有带宽可省。
 
 再叠加**窗口漂移**：同一份 12 开关配置在 4 个时段分别跑出
 1758.8（11 开关）/ 1834.1 / 1847.8 / **1786.2** ms（对应 backward 752 / 825 / 818 / 768 ms）——
