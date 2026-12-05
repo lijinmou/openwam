@@ -21,6 +21,7 @@ CONTIG_MODULATE = "OPENWAM_CONTIG_MODULATE"
 ROPE_FP32 = "OPENWAM_ROPE_FP32"
 NO_ATTN_CKPT = "OPENWAM_NO_ATTN_CKPT"
 SINGLE_ALLGATHER = "OPENWAM_ZERO3_SINGLE_ALLGATHER"
+SKIP_AVAILABLE_GATHER = "OPENWAM_ZERO3_SKIP_AVAILABLE_GATHER"
 
 
 def _on(name):
@@ -408,9 +409,22 @@ def install_packed_persistent_allgather():
 
     single = _on(SINGLE_ALLGATHER)
 
+    skip_available = _on(SKIP_AVAILABLE_GATHER)
+
     def packed(self, param_list, hierarchy=0, quantize=False):
         if quantize or not param_list:
             return original(self, param_list, hierarchy, quantize)
+        if skip_available:
+            # With KEEP_GATHERED the parameters never leave the AVAILABLE state,
+            # so ``_post_step``'s restore re-gathers 12 GB that is already local
+            # (measured 96 ms per step).  Skip them; the optimizer writes the
+            # updated slices straight into the gathered tensors.
+            from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
+            pending = [p for p in param_list
+                       if getattr(p, "ds_status", None) is not ZeroParamStatus.AVAILABLE]
+            if not pending:
+                return None
+            param_list = pending
         if any(hasattr(p, "ds_secondary_tensor") for p in param_list):
             return original(self, param_list, hierarchy, quantize)
         if not single and (len(param_list) < 128
