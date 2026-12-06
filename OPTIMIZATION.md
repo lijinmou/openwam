@@ -503,6 +503,21 @@ grad_norm 按 bf16 记录，9 个差异步的绝对差正好是 1–2 个量化�
 | 网络（ReduceScatter + AllGather） | 133 ms | 已由预取重叠；关预取反 +182 ms（R5/R32） |
 | AdaLN（fwd + bwd） | 70 ms | 需融合 kernel；mate 的 `fused_dit_*` 是 LayerNorm 语义且无反向（R27） |
 
+### 6.3.1 网络侧的后续路径：MCCL over ACE
+
+网络侧（ReduceScatter 66 ms + AllGather 67 ms ≈ 133 ms）已由预取重叠，env 层的协议/算法/QP/缓冲/跨 NIC
+都试过（R1–R3、R29），没有可复现收益。官方文档给出的下一代路径是 **MCCL over ACE（异步通信引擎）**：
+
+- 文档：https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_over_ace
+- 机制：ACE 是独立硬件单元，负责 H2D/D2H 与 GPU 间异步搬运；MCCL over ACE 用**对称内存**
+  （`mcclMemAlloc` + `mcclCommWindowRegister(..., MCCL_WIN_COLL_SYMMETRIC)`）配合 **MUSA Graph** 执行集合通信，
+  支持 AllReduce / AllGather / ReduceScatter / AllToAll(v)；
+- 启用方式：入口是 **C++ API** `mcclAceCommInitRank`（与 `mcclCommInitRank` 的差别是内部 `isAceComm=true`）。
+  训练框架（DeepSpeed/torch_musa）默认走 SHADER 版本，因此要用 ACE 必须改框架的通信初始化 —— **属越权改造**；
+- 本机可查的事实：`libmccl.so` 里存在 `MCCL_ACE_COLL_BACKEND` 与 `MCCL_ACE_LARGE_SIZE_THRESHOLD`
+  两个环境变量（`strings libmccl.so | grep MCCL_ACE`），但**取值语义未查证**，是否能在 shader 路径上
+  切到 ACE 后端尚待确认——这是 env 层唯一还没试的方向，可作下一轮候选（先确认取值，再同小时 A/B/A）。
+
 ### 6.4 决策记录：接受「贴线」
 
 - 2026-12-06，用户选择**以现有结果收口**（不授权自写 kernel、不改 torch_musa C++ 层）。
