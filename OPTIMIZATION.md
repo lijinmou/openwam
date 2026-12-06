@@ -23,7 +23,7 @@
 | 数值校验 | grad_norm 与开箱**逐位一致**；loss 最大绝对差 ≤1.5e−4（40 步 ≤3.2e−3，相对 0.109%） |
 | 关键优化 | AdaLN 连续化（#10）、参数常驻（#9）、RMSNorm 融合（#8）、规约改为后除（#11）、批量化裁剪范数（#12） |
 
-**阅读顺序**：§1 目标与协议 → §2 起点 → §3 诊断 → §4 已接受的优化 → §5 验证 → §6 结论。
+**阅读顺序**：§1 目标与协议 → §2 起点 → §3 诊断 → §4 已接受的优化 → §5 验证 → §6 结论 → **§7 怎么跑（从本机到训练启动）**。
 想知道「试过但不行」的，看 [REJECTED.md](REJECTED.md)。
 
 ---
@@ -588,3 +588,135 @@ grad_norm 按 bf16 记录，9 个差异步的绝对差正好是 1–2 个量化�
 - 每个接受项都必须同时给出：开关名、机制、同小时 A/B、grad_norm/loss 校验。
 - 只认 `cuda_steps_r*.json`；trace 只用于解释机制，不作为性能结论。
 - 被拒绝的尝试连同根因记录在 [REJECTED.md](REJECTED.md)。
+
+---
+
+## 7. 运行优化后的训练（从本机到训练启动的完整命令）
+
+> 本节是**可直接照抄的执行路径**：本机 → 跳板机 → pod → 同步代码 → 启动两节点 → 取产物 → 回退。
+> 所有路径/端口/网卡参数都已写死在脚本里，照抄即可复现 §5 的数字。
+
+### 7.1 进入跳板机与 pod
+
+```bash
+# 本机 → 跳板机（密码见 ~/.dsh/credentials.md 的 ssh.jumphost 段）
+ssh mccxadmin@10.121.120.7
+
+# 跳板机 → 训练 pod（node0 = 10.121.34.77，node1 = 10.121.33.24）
+kubectl exec -it -n his-test openwam-smoke-0 -- bash
+# 另一台：kubectl exec -it -n his-test openwam-smoke-1 -- bash
+```
+
+集群拓扑（`--master 10.121.34.77`、`bond0`、8 张 HCA）已经写在启动脚本里，不用手填。
+
+### 7.2 把优化后的代码同步到 pod 仓库
+
+仓库里只有三个文件是优化实现（其余是文档/工具）：
+
+```
+runtime/source/model_benchmarks_20261012/adapters/perf_opt.py
+runtime/source/model_benchmarks_20261012/adapters/openwam_zero_policy.py
+runtime/source/model_benchmarks_20261012/adapters/instrumentation.py
+```
+
+pod 上 `/mnt_moer/keen/S5000-zero3-reproduction` 是**两节点共享卷**，只需同步一次（在跳板机上执行）：
+
+```bash
+REPO_POD=/mnt_moer/keen/S5000-zero3-reproduction/runtime/source/model_benchmarks_20261012/adapters
+for f in perf_opt.py openwam_zero_policy.py instrumentation.py; do
+  kubectl cp openwam-repo/runtime/source/model_benchmarks_20261012/adapters/$f \
+    his-test/openwam-smoke-0:$REPO_POD/$f
+done
+```
+
+### 7.3 确认优化开关默认生效
+
+```bash
+kubectl exec -n his-test openwam-smoke-0 -- bash -lc \
+  "grep -n 'default=True' $REPO_POD/perf_opt.py | wc -l"      # 期望 8
+```
+
+运行后还可以在日志里核对（每个 local rank 一行，16 卡共 8 行）：
+
+```bash
+grep -c "FOREACH_NORM patched" <OUT>/z3/node0/launcher.log      # 期望 8
+grep "PERF_OPTIONS" <OUT>/z3/node0/launcher.log                 # 文本缓存/帧预处理/打包 gather 均为 1
+```
+
+### 7.4 启动训练（两台 pod，必须先 0 后 1）
+
+```bash
+# node0（先进；等约 24 s 让 rank0 把监听建起来）
+kubectl exec -n his-test openwam-smoke-0 -- bash -lc \
+  "bash /mnt_moer/keen/opt-runs/run_rank_opt.sh 0 /mnt_moer/keen/opt-runs/<TAG>/z3/node0 29800"
+
+# node1
+kubectl exec -n his-test openwam-smoke-1 -- bash -lc \
+  "bash /mnt_moer/keen/opt-runs/run_rank_opt.sh 1 /mnt_moer/keen/opt-runs/<TAG>/z3/node1 29800"
+```
+
+- `run_rank_opt.sh` 默认会 `source opt_env.sh`（10 个显式开关），而 §4 的另外几项（`CONTIG_MODULATE` /
+  `POST_DIVIDE` / `FOREACH_NORM` / `KEEP_GATHERED`）**代码里就是默认开启**，所以**不加任何环境变量即为优化配置**；
+- 想跑别的配置就换脚本：`run_rank_11sw.sh`（关闭后三项）、`run_rank_2020.sh`（20/20 终检协议）、
+  `run_rank_2020_11.sh`（11 开关 + 20/20）；
+- 一次 A/B/A 全流程可直接交给工具（自动清残留、失败重试、窗口自检）：
+
+```bash
+tools/run_ab.py aba --control-runner run_rank_off.sh --variant-runner run_rank_opt.sh --noise-ms 25
+```
+
+### 7.5 取产物与判读
+
+```bash
+OUT=/mnt_moer/keen/opt-runs/<TAG>
+ls $OUT/z3/node0/cuda_steps_r*.json   # 16 个文件才算跑完（8 卡 × 2 节点）
+```
+
+| 文件 | 用途 |
+| --- | --- |
+| `cuda_steps_r*.json` | **唯一性能口径**：每步取 16 rank 最大值，再对计时步取中位 = P50 |
+| `step_diag_r*.json` | forward / backward / optimizer 分阶段 |
+| `losses_r*.json` / `grad_norms_r*.json` | 数值校验（grad_norm 是 bf16 量化，比较用「差几个量化步」） |
+| `launcher.log` | 开关生效证据（`... patched`、`PERF_OPTIONS`） |
+
+### 7.6 回退到开箱基线
+
+> ⚠ `run_rank_box.sh` 只 `source opt_env_box.sh`（仅设 `WARMUP=4 MEASURED=36`），
+> **不含任何关闭开关**；在「接受项默认开启」的当前代码上，它跑出来仍是优化后配置，不等于开箱。
+> 必须显式把 14 个开关关掉。
+
+```bash
+# 方式一：一次生成全关 env（布尔设 0、数值设回旧默认）
+cat > /mnt_moer/keen/opt-runs/opt_env_off.sh <<'EOF'
+export OPENWAM_TEXT_EMBED_CACHE=0
+export OPENWAM_ZERO3_PACK_PERSIST_ALLGATHER=0
+export OPENWAM_FAST_VIDEO_PREPROCESS=0
+export OPENWAM_FUSED_RMSNORM=0
+export OPENWAM_ZERO3_KEEP_GATHERED=0
+export OPENWAM_CONTIG_MODULATE=0
+export OPENWAM_ZERO3_POST_DIVIDE=0
+export OPENWAM_ZERO3_FOREACH_NORM=0
+export OPENWAM_VAE_SPLIT=0
+export OPENWAM_WORKER_FRAMES=0
+export OPENWAM_ZERO3_PREFETCH_BUCKET=25000000
+export OPENWAM_ZERO3_REDUCE_BUCKET=25000000
+export OPENWAM_ZERO3_MAX_LIVE_PARAMS=100000000
+export OPENWAM_ZERO3_MAX_REUSE_DISTANCE=0
+EOF
+
+# 由空 env 的 runner 派生一个使用全关 env 的脚本
+sed 's/opt_env_none\.sh/opt_env_off.sh/' /mnt_moer/keen/opt-runs/run_rank_none.sh \
+  > /mnt_moer/keen/opt-runs/run_rank_off.sh
+bash /mnt_moer/keen/opt-runs/run_rank_off.sh 0 <OUT>/z3/node0 29800
+```
+
+方式二：临时只关掉某一项做 A/B，直接在命令前 `export OPENWAM_X=0`（其余保持默认），
+或用现成的 `run_rank_11sw.sh`（关掉 `CONTIG_MODULATE` / `POST_DIVIDE` / `FOREACH_NORM`）。
+
+### 7.7 三种测量协议怎么写
+
+| 用途 | 写法 |
+| --- | --- |
+| 标准（4 预热 + 4 计时） | 脚本默认，或 `ZERO_REPRO_WARMUP=4 ZERO_REPRO_MEASURED=4` |
+| 快协议（2 预热 + 4 计时，小改动 A/B/A） | `ZERO_REPRO_WARMUP=2 ZERO_REPRO_MEASURED=4` |
+| 终检（40 步、前 20 步不计） | `run_rank_2020.sh`（内部 `WARMUP=20 MEASURED=20`） |
